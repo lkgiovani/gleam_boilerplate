@@ -1,23 +1,31 @@
+import app/telemetry.{type TelemetryConfig, TelemetryConfig}
 import envoy
 import gleam/int
 import gleam/list
 import gleam/option.{type Option, None, Some}
+import gleam/result
 import gleam/string
+import gleam/uri
 import modules/auth/container.{type Config as AuthConfig, Config as AuthConfig}
 import modules/auth/infra/providers/jwt_token_provider.{JwtConfig}
 import modules/auth/infra/providers/smtp_verification_mailer.{SmtpConfig}
+import modules/payments/container as payments_module
+import modules/payments/infra/stripe/stripe_gateway.{StripeConfig}
 import valkyrie
 import wisp
 
 pub type Config {
   Config(
     service_name: String,
+    version: String,
+    telemetry: TelemetryConfig,
     log_level: wisp.LogLevel,
     port: Int,
     database_url: String,
     database_max_connections: Int,
     redis: valkyrie.Config,
     auth: AuthConfig,
+    payments: payments_module.Config,
     secret_key_base: String,
   )
 }
@@ -41,12 +49,24 @@ pub fn load() -> Result(Config, List(String)) {
     check(positive_int("JWT_REFRESH_EXPIRY_DAYS", 7), 0, problems)
   let #(smtp_port, problems) =
     check(positive_int("SMTP_PORT", 1025), 0, problems)
+  let #(payments, problems) = check(payments(), payments_module.Mock, problems)
+  let #(environment, problems) = check(environment(), "dev", problems)
+  let #(_, problems) = check(otlp_endpoint(), Nil, problems)
+  let #(metric_interval, problems) =
+    check(positive_int("OTEL_METRIC_EXPORT_INTERVAL", 60_000), 0, problems)
 
   case problems {
     [_, ..] -> Error(list.reverse(problems))
     [] ->
       Ok(Config(
         service_name: optional("SERVICE_NAME", "my-service"),
+        version: optional("VERSION", "0.1.0"),
+        telemetry: TelemetryConfig(
+          service_name: optional("SERVICE_NAME", "my-service"),
+          service_version: optional("VERSION", "0.1.0"),
+          environment:,
+          metric_export_interval_ms: metric_interval,
+        ),
         log_level:,
         port:,
         database_url:,
@@ -76,6 +96,7 @@ pub fn load() -> Result(Config, List(String)) {
             base_url: optional("APP_BASE_URL", "http://localhost:3333"),
           ),
         ),
+        payments:,
         secret_key_base: optional("SECRET_KEY_BASE", wisp.random_string(64)),
       ))
   }
@@ -128,6 +149,42 @@ fn positive_int(name: String, default: Int) -> Result(Int, String) {
       case int.parse(raw) {
         Ok(value) if value > 0 -> Ok(value)
         _ -> Error(name <> ": must be a positive integer, got " <> raw)
+      }
+  }
+}
+
+fn payments() -> Result(payments_module.Config, String) {
+  let stripe =
+    StripeConfig(
+      secret_key: optional("STRIPE_SECRET_KEY", ""),
+      webhook_secret: optional("STRIPE_WEBHOOK_SECRET", ""),
+    )
+  payments_module.select(optional("PAYMENT_GATEWAY", "stripe"), stripe)
+  |> result.map_error(fn(problem) { "PAYMENT_GATEWAY: " <> problem })
+}
+
+fn environment() -> Result(String, String) {
+  let environment = optional("APP_ENV", "dev")
+  case list.contains(["dev", "test", "production"], environment) {
+    True -> Ok(environment)
+    False ->
+      Error("APP_ENV: expected dev | test | production, got " <> environment)
+  }
+}
+
+/// The OTLP exporters read OTEL_EXPORTER_OTLP_ENDPOINT themselves (default
+/// http://localhost:4318); it is only validated here.
+fn otlp_endpoint() -> Result(Nil, String) {
+  case maybe("OTEL_EXPORTER_OTLP_ENDPOINT") {
+    None -> Ok(Nil)
+    Some(raw) ->
+      case uri.parse(raw) {
+        Ok(uri.Uri(scheme: Some("http"), host: Some(_), ..))
+        | Ok(uri.Uri(scheme: Some("https"), host: Some(_), ..)) -> Ok(Nil)
+        _ ->
+          Error(
+            "OTEL_EXPORTER_OTLP_ENDPOINT: expected an http(s) URL, got " <> raw,
+          )
       }
   }
 }

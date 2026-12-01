@@ -6,6 +6,8 @@ services:
     environment:
       - SERVICE_NAME=${SERVICE_NAME:-gleam-boilerplate}
       - LOG_LEVEL=${LOG_LEVEL:-info}
+      - APP_ENV=${APP_ENV:-dev}
+      - VERSION=${VERSION:-0.1.0}
       - PORT=3333
       - DATABASE_URL=postgres://postgres:postgres@postgres:5432/boilerplate
       - DATABASE_MAX_CONNECTIONS=${DATABASE_MAX_CONNECTIONS:-10}
@@ -22,6 +24,10 @@ services:
       - SMTP_PORT=1025
       - EMAIL_FROM=${EMAIL_FROM:-noreply@example.com}
       - EMAIL_FROM_NAME=${EMAIL_FROM_NAME:-SaaS Boilerplate}
+      - PAYMENT_GATEWAY=${PAYMENT_GATEWAY:-stripe}
+      - STRIPE_SECRET_KEY=${STRIPE_SECRET_KEY}
+      - STRIPE_WEBHOOK_SECRET=${STRIPE_WEBHOOK_SECRET}
+      - OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318
     depends_on:
       postgres:
         condition: service_healthy
@@ -30,6 +36,8 @@ services:
       flyway:
         condition: service_completed_successfully
       mailhog:
+        condition: service_started
+      otel-collector:
         condition: service_started
 
   postgres:
@@ -80,6 +88,69 @@ services:
       postgres:
         condition: service_healthy
 
+  # OpenTelemetry: the API sends traces, metrics and logs (OTLP) to the
+  # collector, which forwards them to Tempo, Prometheus and Loki. Same configs
+  # as the TypeScript service (monitoring/); host ports shifted so both stacks
+  # can run at once.
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.146.0
+    command: ["--config", "/etc/otelcol/config.yaml"]
+    volumes:
+      - ./monitoring/otel-collector-config.yaml:/etc/otelcol/config.yaml:ro
+    ports:
+      - "4327:4317"
+      - "4328:4318"
+    depends_on:
+      - tempo
+      - loki
+      - prometheus
+
+  tempo:
+    image: grafana/tempo:2.10.1
+    command: ["-config.file=/etc/tempo/config.yaml"]
+    volumes:
+      - ./monitoring/tempo-config.yaml:/etc/tempo/config.yaml:ro
+      - tempo-data:/var/tempo
+
+  loki:
+    image: grafana/loki:3.6.6
+    command: ["-config.file=/etc/loki/config.yaml"]
+    volumes:
+      - ./monitoring/loki-config.yaml:/etc/loki/config.yaml:ro
+      - loki-data:/loki
+
+  prometheus:
+    image: prom/prometheus:v3.9.1
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--web.enable-remote-write-receiver"
+      - "--enable-feature=exemplar-storage"
+      - "--enable-feature=native-histograms"
+    volumes:
+      - ./monitoring/prometheus.yaml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+
+  grafana:
+    image: grafana/grafana:12.3.3
+    ports:
+      - "3002:3000"
+    environment:
+      - GF_AUTH_ANONYMOUS_ENABLED=true
+      - GF_AUTH_ANONYMOUS_ORG_ROLE=Admin
+      - GF_AUTH_DISABLE_LOGIN_FORM=true
+    volumes:
+      - ./monitoring/grafana-datasources.yaml:/etc/grafana/provisioning/datasources/datasources.yaml:ro
+      - grafana-data:/var/lib/grafana
+    depends_on:
+      - prometheus
+      - loki
+      - tempo
+
 volumes:
   postgres-data:
   redis-data:
+  tempo-data:
+  loki-data:
+  prometheus-data:
+  grafana-data:

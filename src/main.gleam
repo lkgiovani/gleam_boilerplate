@@ -1,6 +1,7 @@
 import app/config
 import app/container
 import app/router
+import app/telemetry
 import gleam/erlang/process
 import gleam/http/request.{type Request}
 import gleam/int
@@ -26,10 +27,15 @@ pub fn main() -> Nil {
       )
   }
   wisp.set_logger_level(config.log_level)
+  telemetry.setup(config.telemetry)
 
   let db_name = process.new_name("database")
   let db_config = case pog.url_config(db_name, config.database_url) {
-    Ok(db_config) -> pog.pool_size(db_config, config.database_max_connections)
+    Ok(db_config) ->
+      db_config
+      |> pog.pool_size(config.database_max_connections)
+      // pgo creates a span per query (db.system=postgresql).
+      |> pog.trace(True)
     Error(Nil) ->
       exit("DATABASE_URL: expected postgres://user:pass@host:port/db")
   }

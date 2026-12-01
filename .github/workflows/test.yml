@@ -20,3 +20,39 @@ jobs:
       - run: gleam deps download
       - run: gleam test
       - run: gleam format --check src test
+
+  # test/integration against a real PostgreSQL with the migrations applied.
+  integration:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: boilerplate_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d boilerplate_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: "29"
+          gleam-version: "1.19.2"
+          rebar3-version: "3"
+      - name: Apply migrations
+        run: >-
+          docker run --rm --network host
+          -v "$PWD/migrations:/flyway/sql:ro"
+          flyway/flyway:11
+          -url=jdbc:postgresql://localhost:5432/boilerplate_test
+          -user=postgres -password=postgres migrate
+      - run: gleam deps download
+      - run: gleam test
+        env:
+          TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/boilerplate_test

@@ -1,10 +1,12 @@
 import app/container.{type Context, Context}
+import app/docs
+import app/rate_limit
 import app/router
 import gleam/dynamic/decode
 import gleam/json
 import gleam/list
 import gleam/time/timestamp
-import modules/auth/application/unit_of_work.{type UnitOfWork, Stores}
+import modules/auth/application/unit_of_work.{Stores}
 import modules/auth/container as auth_module
 import modules/auth/domain/refresh_token.{type RefreshToken}
 import modules/auth/domain/tokens.{TokenIdentity}
@@ -14,13 +16,18 @@ import modules/auth/infra/providers/jwt_token_provider.{
 }
 import modules/health/container as health_module
 import modules/health/domain/probes.{Probes}
+import modules/payments/infra/mock/mock_payment_gateway.{type Mock}
+import modules/plans/application/usecases/handle_webhook
+import modules/plans/container as plans_module
 import modules/security/container as security_module
 import modules/security/domain/policy
 import modules/users/container as users_module
 import modules/users/domain/user.{type User, UserSnapshot}
 import modules/users/domain/user_repository.{type UserRepository}
 import modules/users/infra/providers/pbkdf2_password_hasher
+import shared/domain/error.{type AppError}
 import support/auth_fakes.{type SentEmail, VerificationTables}
+import support/in_memory_plans.{type PlansTables}
 import support/in_memory_security_repository.{type SecurityTables}
 import support/in_memory_user_repository
 import support/table.{type Table}
@@ -44,6 +51,9 @@ pub type TestApp {
     refresh_tokens: Table(RefreshToken),
     outbox: Table(SentEmail),
     security: SecurityTables,
+    plans: PlansTables,
+    /// The payment gateway, impersonating "stripe" (programmable).
+    gateway: Mock,
   )
 }
 
@@ -109,11 +119,37 @@ pub fn new_with_dependencies(up up: Bool) -> TestApp {
       ),
     )
 
+  let plans_tables = in_memory_plans.tables()
+  let gateway = mock_payment_gateway.start("stripe")
+  let plans =
+    plans_module.build(
+      plans_module.Ports(
+        plans: in_memory_plans.plan_repository(plans_tables),
+        subscriptions: in_memory_plans.subscription_repository(plans_tables),
+        events: in_memory_plans.payment_event_repository(plans_tables),
+        customers: in_memory_plans.billing_customer_repository(plans_tables),
+        accounts: users.accounts,
+        gateway: mock_payment_gateway.billing(gateway),
+        parser: mock_payment_gateway.webhooks(gateway),
+        log_info: fn(_) { Nil },
+        log_warning: fn(_) { Nil },
+      ),
+      in_memory(
+        handle_webhook.Stores(
+          subscriptions: in_memory_plans.subscription_repository(plans_tables),
+          events: in_memory_plans.payment_event_repository(plans_tables),
+        ),
+        fn() { in_memory_plans.checkpoints(plans_tables) },
+      ),
+    )
+
   TestApp(
     users: users_repo,
     refresh_tokens: refresh_rows,
     outbox:,
     security: security_tables,
+    plans: plans_tables,
+    gateway:,
     ctx: Context(
       health: health_module.build(
         Probes(database: fn() { up }, cache: fn() { up }),
@@ -122,15 +158,23 @@ pub fn new_with_dependencies(up up: Bool) -> TestApp {
       auth: auth.controller,
       users: users.controller,
       security: security.controller,
+      plans: plans.controller,
+      webhooks: plans.webhooks,
       authenticator: auth.authenticator,
+      feature_gate: plans.feature_gate,
+      rate_limiter: rate_limit.new(max: 100, window_ms: 60_000),
+      routes: docs.routes(),
+      service_name: "test-service",
+      version: "0.1.0",
     ),
   )
 }
 
+/// A transaction over the in-memory tables: `Error` restores them.
 fn in_memory(
-  stores: unit_of_work.Stores,
+  stores: stores,
   checkpoints: fn() -> List(fn() -> Nil),
-) -> UnitOfWork(a) {
+) -> fn(fn(stores) -> Result(a, AppError)) -> Result(a, AppError) {
   fn(work) {
     let rollbacks = checkpoints()
     case work(stores) {
