@@ -31,6 +31,7 @@ fn deliver(app: TestApp, id: String, kind: EventKind) -> Response {
       gateway_event_id: id,
       kind:,
       raw_payload: "{\"id\":\"" <> id <> "\"}",
+      occurred_at: None,
     ),
   )
   webhook(app, "stripe", "{\"id\":\"" <> id <> "\"}", "valid")
@@ -112,6 +113,7 @@ pub fn the_parser_receives_the_raw_body_byte_for_byte_test() {
       gateway_event_id: "evt_raw",
       kind: payment_gateway.Unknown,
       raw_payload: "{}",
+      occurred_at: None,
     ),
   )
 
@@ -142,6 +144,7 @@ pub fn checkout_completed_activates_exactly_the_paid_checkout_test() {
         checkout_session_ref: Some("cs_2"),
         customer_ref: Some("cus_1"),
         subscription_ref: Some("sub_2"),
+        paid: True,
       ),
     )
 
@@ -163,6 +166,7 @@ pub fn invoice_failed_updated_and_canceled_test() {
         checkout_session_ref: Some("cs_1"),
         customer_ref: None,
         subscription_ref: Some("sub_1"),
+        paid: True,
       ),
     ).status
 
@@ -183,6 +187,7 @@ pub fn invoice_failed_updated_and_canceled_test() {
         subscription_ref: Some("sub_1"),
         status: Some(payment_gateway.Trialing),
         cancel_at_period_end: True,
+        price_ref: None,
       ),
     ).status
   let assert [updated] = subscription_rows(app)
@@ -203,6 +208,7 @@ pub fn a_duplicate_delivery_is_logged_and_applied_once_test() {
       checkout_session_ref: Some("cs_1"),
       customer_ref: None,
       subscription_ref: Some(sub),
+      paid: True,
     )
   }
 

@@ -3,6 +3,7 @@ import gleam/http
 import gleam/json.{type Json}
 import gleam/list
 import gleam/option.{None, Some}
+import gleam/string
 import gleam/time/timestamp
 import modules/payments/infra/mock/mock_payment_gateway
 import modules/plans/contract/payment_gateway.{StatusSnapshot}
@@ -245,15 +246,16 @@ pub fn checkout_returns_the_session_and_records_a_pending_subscription_test() {
         _ -> Error(Nil)
       }
     })
-  assert checkouts
-    == [
-      payment_gateway.CreateCheckoutInput(
-        customer_id: "cus_mock_ana@example.com",
-        price_id: "price_pro",
-        success_url: "http://x/s",
-        cancel_url: "http://x/c",
-      ),
-    ]
+  let assert [input] = checkouts
+  assert input
+    == payment_gateway.CreateCheckoutInput(
+      customer_id: "cus_mock_ana@example.com",
+      price_id: "price_pro",
+      success_url: "http://x/s",
+      cancel_url: "http://x/c",
+      idempotency_key: input.idempotency_key,
+    )
+  assert string.starts_with(input.idempotency_key, "checkout-")
   let assert [pending] = table.values(app.plans.subscriptions)
   let s = subscription.snapshot(pending)
   assert s.status == subscription.Incomplete
@@ -416,6 +418,40 @@ pub fn billing_portal_test() {
   assert portal(fn(req) { req }, "x").status == 401
 }
 
+pub fn the_gateway_sends_users_back_only_to_allowed_origins_test() {
+  let app = test_app.new()
+  let ana = subscribed(app)
+  let portal =
+    post(
+      "/api/subscriptions/me/portal",
+      json.object([#("return_url", json.string("https://evil.example/x"))]),
+    )
+    |> as_user(ana)
+    |> send(app, _)
+  assert portal.status == 400
+
+  let bob = seed_user(app, "Bob", "bob@example.com", False)
+  let checkout =
+    post(
+      "/api/subscriptions/checkout",
+      json.object([
+        #("plan_slug", json.string("pro")),
+        #("success_url", json.string("https://evil.example/ok")),
+        #("cancel_url", json.string("http://x/c")),
+      ]),
+    )
+    |> as_user(bob)
+    |> send(app, _)
+  assert checkout.status == 400
+  assert !list.any(mock_payment_gateway.calls(app.gateway), fn(call) {
+    case call {
+      mock_payment_gateway.CreateCheckoutSession(input) ->
+        input.success_url == "https://evil.example/ok"
+      _ -> False
+    }
+  })
+}
+
 pub fn refund_is_administrative_test() {
   let app = test_app.new()
   let ana = subscribed(app)
@@ -429,6 +465,10 @@ pub fn refund_is_administrative_test() {
     |> send(app, _)
   }
 
+  mock_payment_gateway.set_charge_customer(
+    app.gateway,
+    "cus_mock_ana@example.com",
+  )
   let ok = refund(root, "ch_1", "1")
   assert ok.status == 200
   assert simulate.read_body(ok)
@@ -436,6 +476,29 @@ pub fn refund_is_administrative_test() {
   assert refund(ana, "ch_1", "1").status == 403
   assert refund(root, "", "1").status == 400
   assert refund(root, "ch_1", "42").status == 404
+}
+
+pub fn a_refund_needs_a_charge_of_the_subscription_customer_test() {
+  let app = test_app.new()
+  let _ = subscribed(app)
+  let root = admin(app)
+  mock_payment_gateway.set_charge_customer(app.gateway, "cus_someone_else")
+
+  let response =
+    post(
+      "/api/subscriptions/1/refund",
+      json.object([#("charge_id", json.string("ch_other"))]),
+    )
+    |> as_user(root)
+    |> send(app, _)
+
+  assert response.status == 400
+  assert !list.any(mock_payment_gateway.calls(app.gateway), fn(call) {
+    case call {
+      mock_payment_gateway.RefundPayment(_) -> True
+      _ -> False
+    }
+  })
 }
 
 pub fn a_gateway_failure_is_a_500_with_a_safe_message_test() {
@@ -450,7 +513,7 @@ pub fn a_gateway_failure_is_a_500_with_a_safe_message_test() {
   let response =
     post(
       "/api/subscriptions/me/portal",
-      json.object([#("return_url", json.string("x"))]),
+      json.object([#("return_url", json.string("https://app/return"))]),
     )
     |> as_user(ana)
     |> send(app, _)

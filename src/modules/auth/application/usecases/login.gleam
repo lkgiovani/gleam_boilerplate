@@ -21,6 +21,8 @@ pub type Deps {
     blocks: BlockChecker,
     tokens: TokenProvider,
     refresh_tokens: RefreshTokenRepository,
+    /// Whether an account must confirm its email before it can sign in.
+    require_email_verification: Bool,
     log_warning: fn(String) -> Nil,
   )
 }
@@ -37,6 +39,10 @@ pub fn execute(
     input.email,
     input.password,
   ))
+  use <- bool.guard(
+    deps.require_email_verification && !account.email_verified,
+    Error(errors.email_not_verified()),
+  )
   use _ <- result.try(ensure_not_blocked(deps.blocks, account.id))
 
   let now = timestamp.system_time()

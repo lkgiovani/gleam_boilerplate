@@ -9,5 +9,7 @@ pub type RefreshTokenRepository {
     lock_by_token_hash: fn(String) -> Result(RefreshToken, AppError),
     revoke_family: fn(String, Timestamp) -> Result(Nil, AppError),
     revoke_all_for_user: fn(Int, Timestamp) -> Result(Nil, AppError),
+    /// Deletes the tokens that expired before the instant. Returns how many.
+    purge_expired: fn(Timestamp) -> Result(Int, AppError),
   )
 }

@@ -1,7 +1,10 @@
 import gleam/option.{Some}
+import gleam/result
 import gleam/time/timestamp
 import modules/users/application/services/account_service
 import modules/users/contract/accounts.{type Accounts, RegisterAccountInput}
+import modules/users/domain/password_hasher.{type PasswordHasher, PasswordHasher}
+import modules/users/domain/user
 import modules/users/infra/providers/pbkdf2_password_hasher
 import shared/domain/error
 import support/in_memory_user_repository
@@ -98,4 +101,51 @@ pub fn confirm_email_and_record_access_test() {
   let assert Ok(account) = accounts.get(account.id)
   assert account.email_verified
   assert account.last_access == Some(now)
+}
+
+/// A hasher that counts how many passwords it derived.
+fn counting_hasher(count: table.Table(Int)) -> PasswordHasher {
+  let real = pbkdf2_password_hasher.new(1000)
+  PasswordHasher(
+    hash: fn(plain) {
+      table.put(count, "n", result.unwrap(table.get(count, "n"), 0) + 1)
+      real.hash(plain)
+    },
+    matches: real.matches,
+  )
+}
+
+pub fn an_unknown_email_costs_a_password_derivation_too_test() {
+  let count = table.new()
+  let accounts =
+    account_service.new(
+      in_memory_user_repository.new(table.new()),
+      counting_hasher(count),
+    )
+  let assert Error(_) =
+    accounts.authenticate("nobody@example.com", "whatever-pw")
+  assert table.get(count, "n") == Ok(1)
+}
+
+pub fn a_stale_copy_does_not_undo_a_concurrent_change_test() {
+  let rows = table.new()
+  let users = in_memory_user_repository.new(rows)
+  let accounts = account_service.new(users, pbkdf2_password_hasher.new(1000))
+  let account = register(accounts)
+  let assert Ok(stale) = users.get_by_id(account.id)
+
+  // A password change lands while another request holds the old copy.
+  let assert Ok(Nil) =
+    accounts.change_password(
+      account.id,
+      "s3cret-password",
+      "brand-new-password",
+    )
+  let assert Ok(_) =
+    users.save(stale, user.record_access(stale, timestamp.system_time()))
+
+  let assert Ok(_) =
+    accounts.authenticate("ana@example.com", "brand-new-password")
+  let assert Ok(after) = accounts.get(account.id)
+  assert after.token_version == account.token_version + 1
 }

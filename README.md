@@ -107,14 +107,16 @@ No TS, a porta do gateway fica em `plans/domain/providers` e o teste de arquitet
 
 | Método | Path | Descrição |
 |---|---|---|
-| `POST` | `/auth/register` | Cria a conta, abre a primeira sessão e envia o email de confirmação |
-| `POST` | `/auth/login` | Retorna access + refresh token |
+| `POST` | `/auth/register` | Cria a conta e envia o email de confirmação. Com `REQUIRE_EMAIL_VERIFICATION=true` (padrão) não abre sessão e responde igual para email livre ou já usado; com `false`, abre a primeira sessão e um email usado dá 409 |
+| `POST` | `/auth/login` | Retorna access + refresh token (403 `email not verified` antes da confirmação) |
 | `POST` | `/auth/refresh` | Troca o refresh token por um par novo (rotação com detecção de roubo) |
-| `POST` / `GET` | `/auth/confirm-email` | Confirma o email com o token recebido |
+| `POST` | `/auth/confirm-email` | Confirma o email com o token recebido |
+| `GET` | `/auth/confirm-email`, `/auth/reset-password` | Páginas HTML que os links do email abrem; não mudam nada, enviam o token (do fragmento `#token=`) por POST |
+| `POST` | `/auth/resend-verification` | Reenvia o link de confirmação (emails desconhecidos respondem igual) |
 | `POST` | `/auth/forgot-password` | Envia o link de reset (emails desconhecidos respondem igual) |
-| `POST` | `/auth/reset-password` | Define a senha nova com o token de reset |
-| `POST` | `/auth/logout` | Revoga o access token (blacklist no Redis) e todos os refresh tokens |
-| `PUT` | `/auth/change-password` | Troca a senha do usuário autenticado |
+| `POST` | `/auth/reset-password` | Define a senha nova com o token de reset e encerra todas as sessões |
+| `POST` | `/auth/logout` | Encerra todas as sessões do usuário (access e refresh tokens) |
+| `PUT` | `/auth/change-password` | Troca a senha do usuário autenticado e encerra todas as sessões |
 | `GET` / `PUT` | `/api/users/me` | Perfil do usuário autenticado |
 | `POST` | `/api/users` | Cria usuário sem senha (admin) |
 | `GET` | `/api/users/:id` | Busca usuário por id (admin) |
@@ -130,14 +132,25 @@ No TS, a porta do gateway fica em `plans/domain/providers` e o teste de arquitet
 | `POST` | `/api/subscriptions/:id/refund` | Estorna uma cobrança (admin) |
 | `POST` | `/api/webhooks/:gateway` | Webhook do gateway (autenticado pela assinatura do corpo bruto) |
 | `GET` | `/health`, `/ready` | Liveness; readiness (Postgres e Redis, 200 ou 503) |
-| `GET` | `/docs`, `/docs/json` | Swagger UI e o documento OpenAPI |
+| `GET` | `/docs`, `/docs/json` | Swagger UI e o documento OpenAPI (só com `DOCS_ENABLED`; desligado em produção por padrão) |
 
 - **Refresh tokens** no Postgres: só o hash SHA-256 é salvo, cada token pertence a uma família e só pode ser trocado uma vez. Reapresentar um token já usado revoga a família inteira e reporta uma atividade `CRITICAL` ao `security`.
 - **Bloqueio automático** (security): 3 atividades `CRITICAL` em 1h bloqueiam a conta por 24h; administradores nunca são bloqueados automaticamente.
 - **Dois modos de entrega**: `Authorization: Bearer <token>` (mobile/API) ou, com o header `X-Auth-Mode: cookie`, cookies httpOnly `access_token` e `refresh_token` (web).
 - **Webhook idempotente** (plans): cada evento é gravado em `payment_events` antes de ser aplicado; a mudança na assinatura e a marca de "processado" vão na mesma transação, com o evento travado (`FOR UPDATE`). Uma entrega duplicada não muda nada; uma falha deixa o evento não processado (com o motivo) para o retry do gateway.
 - **Feature gate**: `feature_gate.require_feature(ctx.feature_gate, principal, "export")` deixa passar só quem tem uma assinatura ativa cujo plano inclui a feature. Nenhuma rota do boilerplate usa; é para as rotas do app.
-- **Gateways**: `PAYMENT_GATEWAY=stripe` usa a API do Stripe (o app sobe sem chaves; só as chamadas de cobrança falham). `PAYMENT_GATEWAY=mock` não precisa de chave e rejeita todo webhook. Um nome desconhecido impede o boot.
+- **Gateways**: `PAYMENT_GATEWAY=stripe` usa a API do Stripe e exige `STRIPE_SECRET_KEY` e `STRIPE_WEBHOOK_SECRET` no boot. `PAYMENT_GATEWAY=mock` não precisa de chave, rejeita todo webhook e é recusado com `APP_ENV=production`. Um nome desconhecido impede o boot.
+
+### Segurança
+
+- **Segredos**: o boot falha se `JWT_ACCESS_SECRET` / `JWT_REFRESH_SECRET` faltarem, tiverem menos de 32 bytes, forem iguais ou parecerem placeholder. Gere com `openssl rand -hex 32`.
+- **Sessões**: o access token carrega a geração de sessões do usuário (`ver`). A cada request a conta é lida do banco: conta inativa, geração antiga ou `admin` revogado valem na hora, sem esperar o token expirar. Troca e reset de senha e logout encerram todas as sessões.
+- **Tokens por email** (confirmação e reset): só o SHA-256 fica no banco; o link leva o token no fragmento (`#token=`), que não vai para logs nem `Referer`.
+- **Rate limit**: global por IP (`RATE_LIMIT_MAX`) e, nas rotas públicas do auth, por IP e por conta (`AUTH_RATE_LIMIT_*`). O IP vem do socket; `X-Forwarded-For` só vale vindo de `TRUSTED_PROXIES`.
+- **CORS**: só as origens de `CORS_ALLOWED_ORIGINS` recebem os headers (com credenciais). Toda resposta leva `nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, CSP e, em produção, HSTS.
+- **Pagamentos**: `checkout.session.completed` só ativa com pagamento confirmado; eventos fora de ordem e eventos de assinatura cancelada são ignorados; troca de plano no portal sincroniza o plano local; URLs de retorno precisam ser de `ALLOWED_RETURN_ORIGINS`; o estorno exige que a cobrança seja do cliente da assinatura; chamadas que criam algo no Stripe levam `Idempotency-Key`.
+- **Limpeza**: um worker supervisionado apaga tokens expirados e expira checkouts abandonados (48h) a cada hora.
+- **Redis**: o `valkyrie` não fala TLS. Em produção `REDIS_PASSWORD` é obrigatório; mantenha o Redis numa rede privada.
 
 ## Observabilidade
 
@@ -154,7 +167,8 @@ O SDK do Erlang é uma aplicação OTP que sobe antes do `main` com a configura�
 
 ```bash
 cp .env.example .env
-make infra        # postgres (5433), redis (6380), mailhog (8026), flyway (V1–V10) e a stack de observabilidade
+# preencha os segredos do .env (POSTGRES_PASSWORD, REDIS_PASSWORD, GRAFANA_ADMIN_PASSWORD, JWT_*) com `openssl rand -hex 32`
+make infra        # postgres (5433), redis (6380), mailhog (8026), flyway (V1–V13) e a stack de observabilidade
 make dev          # API em http://localhost:3334, docs em http://localhost:3334/docs
 ```
 
@@ -164,9 +178,9 @@ curl -H 'content-type: application/json' \
      localhost:3334/auth/register
 ```
 
-O link de confirmação aparece no MailHog: http://localhost:8026. Não existe endpoint que torne alguém admin; depois de registrar, use `make promote-admin EMAIL=ana@example.com` e faça login de novo.
+O link de confirmação aparece no MailHog: http://localhost:8026; o login só funciona depois de confirmar. Não existe endpoint que torne alguém admin; depois de registrar, use `make promote-admin EMAIL=ana@example.com`. O papel vale na próxima request (é lido do banco).
 
-Stack completa em containers: `make start`. As portas são diferentes das do TS para as duas stacks rodarem ao mesmo tempo (collector em 4327/4328, Grafana em 3002).
+Stack completa em containers: `make start`. As portas são diferentes das do TS para as duas stacks rodarem ao mesmo tempo (collector em 4327/4328, Grafana em 3002, login `admin` com `GRAFANA_ADMIN_PASSWORD`). Todas escutam só em `127.0.0.1`.
 
 ## Comandos
 
@@ -190,7 +204,7 @@ make docs          # onde fica o Swagger UI
 - **IP do cliente**: o wisp não expõe o endereço do socket, então o `main.gleam` o coloca no header `x-client-ip`, sobrescrevendo o que o cliente mandar. O rate limit conta por esse IP.
 - **Status desconhecido no webhook**: o TS rejeita com `invalidSubscriptionStatus` um status de gateway que "vazou" do adapter. Aqui o contrato só aceita os seis status locais, então esse caso não compila e o erro não existe.
 - **Stripe sem SDK**: as chamadas usam a API REST (form-encoded) e a assinatura do webhook é verificada à mão (HMAC-SHA256 de `t.corpo`, tolerância de 5 min, como os SDKs). O período da assinatura é lido dos items (API "basil") com fallback para o topo (APIs antigas), em vez de fixar uma versão da API.
-- **OpenAPI escrito à mão**: não há Zod para gerar o documento, então cada módulo descreve as suas rotas em `infra/http/*_docs.gleam`. Um teste garante que toda rota documentada existe no router. O Swagger UI vem de CDN (`unpkg`).
+- **OpenAPI escrito à mão**: não há Zod para gerar o documento, então cada módulo descreve as suas rotas em `infra/http/*_docs.gleam`. Um teste garante que toda rota documentada existe no router. O Swagger UI vem de CDN (`unpkg`), numa versão fixa com hashes SRI.
 - **`APP_ENV` em vez de `NODE_ENV`** para o `deployment.environment.name`.
 - **`db.statement`**: o TS apaga o SQL dos spans do Postgres; o `pgo` manda o SQL (sem os parâmetros).
 - **Mock em produção**: com `PAYMENT_GATEWAY=mock` o gateway é um actor iniciado pelo container; os testes usam o mesmo mock, programado por funções (`set_next_event`, `fail`, `calls`).

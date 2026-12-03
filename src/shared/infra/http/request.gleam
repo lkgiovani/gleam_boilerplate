@@ -22,12 +22,15 @@ pub fn require_json(
 }
 
 pub fn decode_json(req: Request, decoder: Decoder(a)) -> Result(a, AppError) {
+  use _ <- result.try(ensure_json_content_type(req))
   case wisp.read_body_bits(req) {
     Error(Nil) -> Error(error.invalid_argument("Invalid request body"))
     Ok(body) -> parse(body, decoder)
   }
 }
 
+/// A body is optional here: without one the `default` is used and no
+/// `content-type` is needed.
 pub fn require_optional_json(
   req: Request,
   decoder: Decoder(a),
@@ -37,13 +40,36 @@ pub fn require_optional_json(
   let decoded = case wisp.read_body_bits(req) {
     Error(Nil) -> Error(error.invalid_argument("Invalid request body"))
     Ok(<<>>) -> Ok(default)
-    Ok(body) ->
+    Ok(body) -> {
+      use _ <- result.try(ensure_json_content_type(req))
       parse(body, decode.optional(decoder))
       |> result.map(option.unwrap(_, default))
+    }
   }
   case decoded {
     Ok(value) -> next(value)
     Error(err) -> response.error(err)
+  }
+}
+
+/// JSON endpoints only read `application/json` bodies. Besides being correct,
+/// it keeps cross-site HTML forms (which cannot send that type without a CORS
+/// preflight) from reaching them.
+fn ensure_json_content_type(req: Request) -> Result(Nil, AppError) {
+  let media_type =
+    request.get_header(req, "content-type")
+    |> result.unwrap("")
+    |> string.split(";")
+    |> list.first
+    |> result.unwrap("")
+    |> string.trim
+    |> string.lowercase
+  case media_type {
+    "application/json" -> Ok(Nil)
+    _ ->
+      Error(error.unsupported_media_type(
+        "Content-Type must be application/json",
+      ))
   }
 }
 

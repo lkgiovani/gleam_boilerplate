@@ -22,6 +22,19 @@ pub fn new(db: pog.Connection) -> PlanRepository {
     save: save(db, _),
     get_by_id: fn(id) { first(db, "id = $1", pog.int(id)) },
     get_by_slug: fn(slug) { first(db, "slug = $1", pog.text(slug)) },
+    get_by_gateway_price_id: fn(gateway_name, price_id) {
+      pog.query(
+        "SELECT "
+        <> columns
+        <> " FROM plans WHERE gateway_name = $1 AND gateway_price_id = $2
+           ORDER BY active DESC, id LIMIT 1",
+      )
+      |> pog.parameter(pog.text(gateway_name))
+      |> pog.parameter(pog.text(price_id))
+      |> pog.returning(row_decoder())
+      |> pog.execute(db)
+      |> postgres.single(entity:, not_found: errors.plan_not_found())
+    },
     list_active: fn() { list_active(db) },
   )
 }

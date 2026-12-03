@@ -32,6 +32,18 @@ pub fn already_subscribed() -> AppError {
   error.invalid_argument("user already has an active subscription")
 }
 
+pub fn return_url_not_allowed() -> AppError {
+  error.invalid_argument(
+    "return URL must be an https URL of an allowed origin (ALLOWED_RETURN_ORIGINS)",
+  )
+}
+
+pub fn charge_not_in_subscription() -> AppError {
+  error.invalid_argument(
+    "charge was not billed to this subscription's customer",
+  )
+}
+
 pub fn missing_gateway_price() -> AppError {
   error.invalid_argument("plan has no gateway price configured")
 }

@@ -4,7 +4,14 @@ import gleam/string
 import gleam/time/timestamp.{type Timestamp}
 
 pub type TokenIdentity {
-  TokenIdentity(user_id: Int, email: String, admin: Bool, email_verified: Bool)
+  TokenIdentity(
+    user_id: Int,
+    email: String,
+    admin: Bool,
+    email_verified: Bool,
+    /// The session generation of the user when the token is issued.
+    token_version: Int,
+  )
 }
 
 pub type TokenClaims {
@@ -13,6 +20,7 @@ pub type TokenClaims {
     email: String,
     admin: Bool,
     email_verified: Bool,
+    token_version: Int,
     token_id: String,
     expires_at: Timestamp,
   )

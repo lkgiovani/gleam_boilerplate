@@ -6,7 +6,9 @@ import modules/plans/application/usecases/delete_plan
 import modules/plans/application/usecases/get_plan
 import modules/plans/application/usecases/get_subscription
 import modules/plans/application/usecases/get_subscription_status
-import modules/plans/application/usecases/handle_webhook.{type Stores, Stores}
+import modules/plans/application/usecases/handle_webhook.{
+  type FollowUp, type Stores, Stores,
+}
 import modules/plans/application/usecases/list_plans
 import modules/plans/application/usecases/refund_payment
 import modules/plans/application/usecases/subscribe
@@ -37,6 +39,7 @@ import modules/plans/infra/persistence/pg_subscription_repository
 import modules/users/contract/accounts.{type Accounts}
 import pog
 import shared/domain/error.{type AppError}
+import shared/infra/http/origin
 import shared/infra/observability/instrument.{instrument}
 import shared/infra/persistence/postgres
 import wisp
@@ -59,6 +62,9 @@ pub type Ports {
     accounts: Accounts,
     gateway: PaymentGateway,
     parser: WebhookParser,
+    /// Whether a checkout or the billing portal may send the user back to
+    /// this URL.
+    is_allowed_return_url: fn(String) -> Bool,
     log_info: fn(String) -> Nil,
     log_warning: fn(String) -> Nil,
   )
@@ -66,14 +72,17 @@ pub type Ports {
 
 /// The transaction of the webhook: the work gets the repositories bound to it.
 pub type WebhookTransaction =
-  fn(fn(Stores) -> Result(Nil, AppError)) -> Result(Nil, AppError)
+  fn(fn(Stores) -> Result(List(FollowUp), AppError)) ->
+    Result(List(FollowUp), AppError)
 
-/// The gateway ports come from modules/payments.
+/// The gateway ports come from modules/payments. `allowed_return_origins` are
+/// the origins (`https://app.example.com`) the gateway may send users back to.
 pub fn new(
   db: pog.Connection,
   accounts: Accounts,
   gateway: PaymentGateway,
   parser: WebhookParser,
+  allowed_return_origins allowed_return_origins: List(String),
 ) -> PlansModule {
   build(
     Ports(
@@ -84,13 +93,15 @@ pub fn new(
       accounts:,
       gateway:,
       parser:,
+      is_allowed_return_url: origin.allows(allowed_return_origins, _),
       log_info: wisp.log_info,
       log_warning: wisp.log_warning,
     ),
     postgres.transaction(db, fn(conn) {
       Stores(
-        subscriptions: pg_subscription_repository.new(conn),
+        subscriptions: pg_subscription_repository.locking(conn),
         events: pg_payment_event_repository.new(conn),
+        plans: pg_plan_repository.new(conn),
       )
     }),
   )
@@ -109,6 +120,7 @@ pub fn build(ports: Ports, webhook_tx: WebhookTransaction) -> PlansModule {
       customers: ports.customers,
       accounts: ports.accounts,
       gateway:,
+      is_allowed_return_url: ports.is_allowed_return_url,
     )
   let current = get_subscription.Deps(subscriptions:, plans:)
   let cancel =
@@ -119,13 +131,19 @@ pub fn build(ports: Ports, webhook_tx: WebhookTransaction) -> PlansModule {
     )
   let status = get_subscription_status.Deps(subscriptions:, gateway:)
   let payment_method = update_payment_method.Deps(subscriptions:, gateway:)
-  let portal = create_billing_portal.Deps(subscriptions:, gateway:)
+  let portal =
+    create_billing_portal.Deps(
+      subscriptions:,
+      gateway:,
+      is_allowed_return_url: ports.is_allowed_return_url,
+    )
   let refund = refund_payment.Deps(subscriptions:, gateway:)
   let feature = check_feature_access.Deps(subscriptions:, plans:)
   let webhook =
     handle_webhook.Deps(
       events: ports.events,
       in_tx: webhook_tx,
+      gateway:,
       log_info: ports.log_info,
       log_warning: ports.log_warning,
     )

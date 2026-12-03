@@ -1,5 +1,6 @@
 import app/container.{Context}
 import app/docs
+import app/http_telemetry
 import app/rate_limit
 import gleam/dict
 import gleam/dynamic/decode
@@ -19,7 +20,7 @@ fn header(response: response.Response(a), name: String) -> String {
 
 // CORS
 
-pub fn a_preflight_reflects_the_origin_with_credentials_test() {
+pub fn a_preflight_allows_only_listed_origins_test() {
   let response =
     simulate.request(http.Options, "/api/plans")
     |> simulate.header("origin", "https://app.example.com")
@@ -32,7 +33,18 @@ pub fn a_preflight_reflects_the_origin_with_credentials_test() {
   assert header(response, "access-control-allow-credentials") == "true"
   assert header(response, "access-control-allow-methods")
     == "GET, POST, PUT, DELETE, PATCH, OPTIONS"
-  assert header(response, "access-control-allow-headers") == "*"
+  assert header(response, "access-control-allow-headers")
+    == "authorization, content-type, x-auth-mode, x-device-id, x-request-id"
+
+  let foreign =
+    simulate.request(http.Options, "/api/plans")
+    |> simulate.header("origin", "https://evil.example")
+    |> simulate.header("access-control-request-method", "POST")
+    |> send(test_app.new(), _)
+  assert response.get_header(foreign, "access-control-allow-origin")
+    == Error(Nil)
+  assert response.get_header(foreign, "access-control-allow-credentials")
+    == Error(Nil)
 }
 
 pub fn simple_requests_get_the_cors_headers_test() {
@@ -43,7 +55,17 @@ pub fn simple_requests_get_the_cors_headers_test() {
   assert with_origin.status == 200
   assert header(with_origin, "access-control-allow-origin")
     == "https://app.example.com"
-  assert header(with_origin, "access-control-expose-headers") == "*"
+  assert string.contains(
+    header(with_origin, "access-control-expose-headers"),
+    "x-request-id",
+  )
+
+  let foreign =
+    simulate.request(http.Get, "/health")
+    |> simulate.header("origin", "https://evil.example")
+    |> send(test_app.new(), _)
+  assert response.get_header(foreign, "access-control-allow-origin")
+    == Error(Nil)
 
   let without_origin =
     simulate.request(http.Get, "/health") |> send(test_app.new(), _)
@@ -98,6 +120,44 @@ pub fn the_request_id_is_echoed_or_generated_test() {
 
   let generated = simulate.request(http.Get, "/health") |> send(app, _)
   assert string.length(header(generated, "x-request-id")) == 26
+
+  // An id that could forge log lines or headers is replaced.
+  let forged =
+    simulate.request(http.Get, "/health")
+    |> simulate.header("x-request-id", "abc\" level=error msg=\"forged")
+    |> send(app, _)
+  assert string.length(header(forged, "x-request-id")) == 26
+  assert !http_telemetry.is_request_id(string.repeat("a", 65))
+  assert http_telemetry.is_request_id("req_1.A-b")
+}
+
+pub fn made_up_methods_share_one_metric_label_test() {
+  assert http_telemetry.method_label(http.Get) == "GET"
+  assert http_telemetry.method_label(http.Other("XYZ123")) == "_OTHER"
+}
+
+// Security headers
+
+pub fn every_answer_carries_the_security_headers_test() {
+  let response =
+    simulate.request(http.Get, "/health") |> send(test_app.new(), _)
+  assert header(response, "x-content-type-options") == "nosniff"
+  assert header(response, "x-frame-options") == "DENY"
+  assert header(response, "referrer-policy") == "no-referrer"
+  assert string.contains(
+    header(response, "content-security-policy"),
+    "default-src 'none'",
+  )
+  assert response.get_header(response, "strict-transport-security")
+    == Error(Nil)
+
+  let production =
+    test_app.new_with(test_app.Options(..test_app.options(), production: True))
+  let secured = simulate.request(http.Get, "/health") |> send(production, _)
+  assert string.starts_with(
+    header(secured, "strict-transport-security"),
+    "max-age=",
+  )
 }
 
 // Docs
@@ -115,7 +175,7 @@ pub fn the_openapi_document_lists_every_route_test() {
       body,
       decode.at(["paths"], decode.dict(decode.string, decode.dynamic)),
     )
-  assert dict.size(paths) == 27
+  assert dict.size(paths) == 28
   let assert Ok(_) =
     json.parse(
       body,
@@ -124,7 +184,22 @@ pub fn the_openapi_document_lists_every_route_test() {
 
   let ui = simulate.request(http.Get, "/docs") |> send(test_app.new(), _)
   assert ui.status == 200
-  assert string.contains(simulate.read_body(ui), "/docs/json")
+  let html = simulate.read_body(ui)
+  assert string.contains(html, "/docs/json")
+  // Pinned to one version, with integrity hashes.
+  assert string.contains(html, "swagger-ui-dist@5.36.0/")
+  assert string.contains(html, "integrity=\"sha384-")
+  assert string.contains(header(ui, "content-security-policy"), "'sha256-")
+}
+
+pub fn the_docs_can_be_turned_off_test() {
+  let app =
+    test_app.new_with(
+      test_app.Options(..test_app.options(), docs_enabled: False),
+    )
+  assert { simulate.request(http.Get, "/docs") |> send(app, _) }.status == 404
+  assert { simulate.request(http.Get, "/docs/json") |> send(app, _) }.status
+    == 404
 }
 
 /// Every documented route is served: none answers "Route ... not found".

@@ -1,4 +1,6 @@
 import gleam/dynamic/decode.{type Decoder}
+import gleam/result
+import gleam/time/timestamp.{type Timestamp}
 import modules/auth/domain/email_verification_token.{
   type EmailVerificationToken, EmailVerificationSnapshot,
 }
@@ -18,10 +20,46 @@ pub fn new(db: pog.Connection) -> VerificationTokenRepository {
     add_email_token: add_email_token(db, _),
     lock_email_token: lock_email_token(db, _),
     save_email_token: save_email_token(db, _),
+    invalidate_email_tokens: fn(user_id, at) {
+      pog.query(
+        "UPDATE email_verification_tokens SET used = TRUE
+         WHERE user_id = $1 AND NOT used AND expires_at > $2",
+      )
+      |> pog.parameter(pog.int(user_id))
+      |> pog.parameter(pog.timestamp(at))
+      |> pog.execute(db)
+      |> postgres.done(entity: email_entity)
+    },
     add_password_reset_token: add_password_reset_token(db, _),
     lock_password_reset_token: lock_password_reset_token(db, _),
     save_password_reset_token: save_password_reset_token(db, _),
+    invalidate_password_reset_tokens: fn(user_id, at) {
+      pog.query(
+        "UPDATE password_reset_tokens SET used = TRUE, used_at = $2
+         WHERE user_id = $1 AND NOT used",
+      )
+      |> pog.parameter(pog.int(user_id))
+      |> pog.parameter(pog.timestamp(at))
+      |> pog.execute(db)
+      |> postgres.done(entity: reset_entity)
+    },
+    purge_expired: purge_expired(db, _),
   )
+}
+
+fn purge_expired(
+  db: pog.Connection,
+  before: Timestamp,
+) -> Result(Int, AppError) {
+  let purge = fn(table, entity) {
+    pog.query("DELETE FROM " <> table <> " WHERE expires_at < $1")
+    |> pog.parameter(pog.timestamp(before))
+    |> pog.execute(db)
+    |> postgres.count(entity:)
+  }
+  use emails <- result.try(purge("email_verification_tokens", email_entity))
+  use resets <- result.map(purge("password_reset_tokens", reset_entity))
+  emails + resets
 }
 
 const email_entity = "EmailVerificationToken"
@@ -32,12 +70,12 @@ fn add_email_token(
 ) -> Result(Nil, AppError) {
   let s = email_verification_token.snapshot(token)
   pog.query(
-    "INSERT INTO email_verification_tokens (user_id, email, token, expires_at, verified_at, used, created_at)
+    "INSERT INTO email_verification_tokens (user_id, email, token_hash, expires_at, verified_at, used, created_at)
      VALUES ($1, $2, $3, $4, $5, $6, $7)",
   )
   |> pog.parameter(pog.int(s.user_id))
   |> pog.parameter(pog.text(s.email))
-  |> pog.parameter(pog.text(s.token))
+  |> pog.parameter(pog.text(s.token_hash))
   |> pog.parameter(pog.timestamp(s.expires_at))
   |> pog.parameter(pog.nullable(pog.timestamp, s.verified_at))
   |> pog.parameter(pog.bool(s.used))
@@ -48,14 +86,14 @@ fn add_email_token(
 
 fn lock_email_token(
   db: pog.Connection,
-  token: String,
+  token_hash: String,
 ) -> Result(EmailVerificationToken, AppError) {
   pog.query(
-    "SELECT id, user_id, email, token, expires_at AT TIME ZONE 'UTC',
+    "SELECT id, user_id, email, token_hash, expires_at AT TIME ZONE 'UTC',
             verified_at AT TIME ZONE 'UTC', used, created_at AT TIME ZONE 'UTC'
-     FROM email_verification_tokens WHERE token = $1 FOR UPDATE",
+     FROM email_verification_tokens WHERE token_hash = $1 FOR UPDATE",
   )
-  |> pog.parameter(pog.text(token))
+  |> pog.parameter(pog.text(token_hash))
   |> pog.returning(email_row())
   |> pog.execute(db)
   |> postgres.single(
@@ -86,7 +124,7 @@ fn email_row() -> Decoder(EmailVerificationToken) {
   use id <- decode.field(0, decode.int)
   use user_id <- decode.field(1, decode.int)
   use email <- decode.field(2, decode.string)
-  use token <- decode.field(3, decode.string)
+  use token_hash <- decode.field(3, decode.string)
   use expires_at <- decode.field(4, pog.timestamp_decoder())
   use verified_at <- decode.field(5, decode.optional(pog.timestamp_decoder()))
   use used <- decode.field(6, decode.bool)
@@ -96,7 +134,7 @@ fn email_row() -> Decoder(EmailVerificationToken) {
       id:,
       user_id:,
       email:,
-      token:,
+      token_hash:,
       expires_at:,
       verified_at:,
       used:,
@@ -113,12 +151,12 @@ fn add_password_reset_token(
 ) -> Result(Nil, AppError) {
   let s = password_reset_token.snapshot(token)
   pog.query(
-    "INSERT INTO password_reset_tokens (user_id, email, token, expires_at, used, used_at, created_at)
+    "INSERT INTO password_reset_tokens (user_id, email, token_hash, expires_at, used, used_at, created_at)
      VALUES ($1, $2, $3, $4, $5, $6, $7)",
   )
   |> pog.parameter(pog.int(s.user_id))
   |> pog.parameter(pog.text(s.email))
-  |> pog.parameter(pog.text(s.token))
+  |> pog.parameter(pog.text(s.token_hash))
   |> pog.parameter(pog.timestamp(s.expires_at))
   |> pog.parameter(pog.bool(s.used))
   |> pog.parameter(pog.nullable(pog.timestamp, s.used_at))
@@ -129,14 +167,14 @@ fn add_password_reset_token(
 
 fn lock_password_reset_token(
   db: pog.Connection,
-  token: String,
+  token_hash: String,
 ) -> Result(PasswordResetToken, AppError) {
   pog.query(
-    "SELECT id, user_id, email, token, expires_at AT TIME ZONE 'UTC', used,
+    "SELECT id, user_id, email, token_hash, expires_at AT TIME ZONE 'UTC', used,
             used_at AT TIME ZONE 'UTC', created_at AT TIME ZONE 'UTC'
-     FROM password_reset_tokens WHERE token = $1 FOR UPDATE",
+     FROM password_reset_tokens WHERE token_hash = $1 FOR UPDATE",
   )
-  |> pog.parameter(pog.text(token))
+  |> pog.parameter(pog.text(token_hash))
   |> pog.returning(reset_row())
   |> pog.execute(db)
   |> postgres.single(
@@ -167,7 +205,7 @@ fn reset_row() -> Decoder(PasswordResetToken) {
   use id <- decode.field(0, decode.int)
   use user_id <- decode.field(1, decode.int)
   use email <- decode.field(2, decode.string)
-  use token <- decode.field(3, decode.string)
+  use token_hash <- decode.field(3, decode.string)
   use expires_at <- decode.field(4, pog.timestamp_decoder())
   use used <- decode.field(5, decode.bool)
   use used_at <- decode.field(6, decode.optional(pog.timestamp_decoder()))
@@ -177,7 +215,7 @@ fn reset_row() -> Decoder(PasswordResetToken) {
       id:,
       user_id:,
       email:,
-      token:,
+      token_hash:,
       expires_at:,
       used:,
       used_at:,

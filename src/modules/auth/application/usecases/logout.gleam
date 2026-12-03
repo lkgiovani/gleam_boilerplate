@@ -7,12 +7,20 @@ import modules/auth/application/dto.{type LogoutInput}
 import modules/auth/domain/errors
 import modules/auth/domain/refresh_token_repository.{type RefreshTokenRepository}
 import modules/auth/domain/token_blacklist.{type TokenBlacklist}
+import modules/users/contract/accounts.{type Accounts}
 import shared/domain/error.{type AppError}
 
 pub type Deps {
-  Deps(blacklist: TokenBlacklist, refresh_tokens: RefreshTokenRepository)
+  Deps(
+    blacklist: TokenBlacklist,
+    refresh_tokens: RefreshTokenRepository,
+    accounts: Accounts,
+  )
 }
 
+/// Ends every session of the user: the presented access token is blacklisted,
+/// the refresh tokens are revoked and the access tokens of the other devices
+/// stop being accepted (the account moves to a new session generation).
 pub fn execute(deps: Deps, input: LogoutInput) -> Result(Nil, AppError) {
   use <- bool.guard(
     input.user_id <= 0 || input.token_id == "",
@@ -32,5 +40,9 @@ pub fn execute(deps: Deps, input: LogoutInput) -> Result(Nil, AppError) {
     False -> Ok(Nil)
   })
 
-  deps.refresh_tokens.revoke_all_for_user(input.user_id, now)
+  use _ <- result.try(deps.refresh_tokens.revoke_all_for_user(
+    input.user_id,
+    now,
+  ))
+  deps.accounts.revoke_sessions(input.user_id)
 }

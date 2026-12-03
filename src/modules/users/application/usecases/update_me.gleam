@@ -14,5 +14,5 @@ pub fn execute(
     found,
     ProfileChanges(name: input.name, img_url: input.img_url),
   ))
-  users.save(changed) |> result.map(mappers.to_account)
+  users.save(found, changed) |> result.map(mappers.to_account)
 }

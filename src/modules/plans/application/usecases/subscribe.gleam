@@ -1,3 +1,7 @@
+import gleam/bit_array
+import gleam/bool
+import gleam/crypto
+import gleam/int
 import gleam/option.{Some}
 import gleam/result
 import modules/plans/application/dto.{
@@ -25,18 +29,28 @@ pub type Deps {
     customers: BillingCustomerRepository,
     accounts: Accounts,
     gateway: PaymentGateway,
+    /// Whether the gateway may send the user back to this URL.
+    is_allowed_return_url: fn(String) -> Bool,
   )
 }
 
 /// Starts a checkout at the payment gateway and records the pending
 /// subscription. The gateway customer of a user is created once and reused
-/// afterwards.
+/// afterwards. Only an active plan can be bought, and the gateway sends the
+/// user back only to the allowed origins, never to a site of the caller's
+/// choosing.
 pub fn execute(
   deps: Deps,
   input: SubscribeInput,
 ) -> Result(SubscribeOutput, AppError) {
+  use <- bool.guard(
+    !deps.is_allowed_return_url(input.success_url)
+      || !deps.is_allowed_return_url(input.cancel_url),
+    Error(errors.return_url_not_allowed()),
+  )
   use _ <- result.try(ensure_not_entitled(deps, input.user_id))
   use found <- result.try(deps.plans.get_by_slug(input.plan_slug))
+  use <- bool.guard(!plan.is_active(found), Error(errors.plan_not_found()))
   use price_id <- result.try(plan.checkout_price_id(found))
   use customer_id <- result.try(gateway_customer(deps, input.user_id))
 
@@ -47,6 +61,10 @@ pub fn execute(
       price_id:,
       success_url: input.success_url,
       cancel_url: input.cancel_url,
+      idempotency_key: "checkout-"
+        <> int.to_string(input.user_id)
+        <> "-"
+        <> random_key(),
     ))
     |> result.map_error(error.with_cause(errors.failed_to_create_checkout(), _)),
   )
@@ -85,6 +103,8 @@ fn ensure_not_entitled(deps: Deps, user_id: Int) -> Result(Nil, AppError) {
 }
 
 /// The user's customer at the active gateway, created on the first checkout.
+/// The key is the user: a retried creation returns the customer the first one
+/// made.
 fn gateway_customer(deps: Deps, user_id: Int) -> Result(String, AppError) {
   case deps.customers.find(user_id, deps.gateway.name) {
     Ok(customer) -> Ok(customer.gateway_customer_id)
@@ -97,6 +117,7 @@ fn gateway_customer(deps: Deps, user_id: Int) -> Result(String, AppError) {
             deps.gateway.create_customer(CreateCustomerInput(
               email: account.email,
               name: account.name,
+              idempotency_key: "customer-" <> int.to_string(user_id),
             ))
             |> result.map_error(error.with_cause(
               errors.failed_to_create_customer(),
@@ -114,4 +135,8 @@ fn gateway_customer(deps: Deps, user_id: Int) -> Result(String, AppError) {
         }
       }
   }
+}
+
+fn random_key() -> String {
+  crypto.strong_random_bytes(16) |> bit_array.base16_encode
 }

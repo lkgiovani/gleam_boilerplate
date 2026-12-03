@@ -25,6 +25,7 @@ pub fn issue(
       email: account.email,
       admin: account.admin,
       email_verified: account.email_verified,
+      token_version: account.token_version,
     ))
 
   let params =

@@ -10,6 +10,7 @@ pub type ErrorCode {
   FailedPrecondition
   Expired
   ResourceExhausted
+  UnsupportedMediaType
   Unavailable
   Internal
 }
@@ -67,6 +68,10 @@ pub fn resource_exhausted(message: String) -> AppError {
   new(ResourceExhausted, message, False)
 }
 
+pub fn unsupported_media_type(message: String) -> AppError {
+  new(UnsupportedMediaType, message, False)
+}
+
 pub fn unavailable(message: String) -> AppError {
   new(Unavailable, message, True)
 }
@@ -94,6 +99,7 @@ pub fn code_name(code: ErrorCode) -> String {
     FailedPrecondition -> "FAILED_PRECONDITION"
     Expired -> "EXPIRED"
     ResourceExhausted -> "RESOURCE_EXHAUSTED"
+    UnsupportedMediaType -> "UNSUPPORTED_MEDIA_TYPE"
     Unavailable -> "UNAVAILABLE"
     Internal -> "INTERNAL"
   }

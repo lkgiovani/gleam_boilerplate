@@ -24,7 +24,8 @@ pub fn new(users: UserRepository, hasher: PasswordHasher) -> Accounts {
     },
     get: fn(id) { users.get_by_id(id) |> result.map(mappers.to_account) },
     get_by_email: fn(email) {
-      users.get_by_email(email) |> result.map(mappers.to_account)
+      users.get_by_email(user.normalize_email(email))
+      |> result.map(mappers.to_account)
     },
     confirm_email: fn(id) {
       change(users, id, fn(u) { Ok(user.verify_email(u)) })
@@ -36,9 +37,14 @@ pub fn new(users: UserRepository, hasher: PasswordHasher) -> Accounts {
     record_access: fn(id, at: Timestamp) {
       change(users, id, fn(u) { Ok(user.record_access(u, at)) })
     },
+    revoke_sessions: fn(id) {
+      change(users, id, fn(u) { Ok(user.revoke_sessions(u)) })
+    },
   )
 }
 
+/// The password is hashed before the email is looked up, so a taken email and
+/// a free one cost the same work.
 fn register(
   users: UserRepository,
   hasher: PasswordHasher,
@@ -49,36 +55,49 @@ fn register(
     Error(errors.missing_registration_fields()),
   )
   use _ <- result.try(user.validate_password(input.password))
-  use _ <- result.try(ensure_email_available(users, input.email))
+  use _ <- result.try(user.create(input.name, input.email))
   use hash <- result.try(hash_password(hasher, input.password))
   use new_user <- result.try(user.create_local(input.name, input.email, hash))
+  use _ <- result.try(ensure_email_available(users, user.email(new_user)))
   users.add(new_user) |> result.map(mappers.to_account)
 }
 
+/// Unknown email, account without a local password and wrong password all end
+/// in the same error after one password derivation, so neither the answer nor
+/// its timing tells whether the account exists. The account state is checked
+/// only after the password matched.
 fn authenticate(
   users: UserRepository,
   hasher: PasswordHasher,
   email: String,
   password: String,
 ) -> Result(Account, AppError) {
-  use found <- result.try(
-    users.get_by_email(email)
-    |> result.map_error(fn(err) {
-      case error.is_not_found(err) {
-        True -> errors.invalid_credentials()
-        False -> err
-      }
-    }),
+  use <- bool.guard(
+    string.length(password) > errors.max_password_length,
+    Error(errors.invalid_credentials()),
   )
-  use _ <- result.try(user.ensure_can_sign_in(found))
-
-  case user.password_hash(found) {
-    Some(hash) ->
-      case hasher.matches(hash, password) {
-        True -> Ok(mappers.to_account(found))
-        False -> Error(errors.invalid_credentials())
+  let rejected = fn() {
+    let _ = hasher.hash(password)
+    Error(errors.invalid_credentials())
+  }
+  case users.get_by_email(user.normalize_email(email)) {
+    Error(err) ->
+      case error.is_not_found(err) {
+        True -> rejected()
+        False -> Error(err)
       }
-    None -> Error(errors.invalid_credentials())
+    Ok(found) ->
+      case user.password_hash(found) {
+        None -> rejected()
+        Some(hash) ->
+          case hasher.matches(hash, password) {
+            False -> Error(errors.invalid_credentials())
+            True -> {
+              use _ <- result.map(user.ensure_can_sign_in(found))
+              mappers.to_account(found)
+            }
+          }
+      }
   }
 }
 
@@ -93,6 +112,11 @@ fn change_password(
     string.length(next) < errors.min_password_length,
     Error(errors.new_password_too_short()),
   )
+  use _ <- result.try(user.validate_password(next))
+  use <- bool.guard(
+    string.length(current) > errors.max_password_length,
+    Error(errors.current_password_incorrect()),
+  )
   use found <- change(users, id)
   case user.password_hash(found) {
     None -> Error(errors.no_local_password())
@@ -101,7 +125,7 @@ fn change_password(
         False -> Error(errors.current_password_incorrect())
         True ->
           hash_password(hasher, next)
-          |> result.map(user.set_password_hash(found, _))
+          |> result.map(user.change_password_hash(found, _))
       }
   }
 }
@@ -114,7 +138,8 @@ fn reset_password(
 ) -> Result(Nil, AppError) {
   use _ <- result.try(user.validate_password(next))
   use found <- change(users, id)
-  hash_password(hasher, next) |> result.map(user.set_password_hash(found, _))
+  hash_password(hasher, next)
+  |> result.map(user.change_password_hash(found, _))
 }
 
 fn change(
@@ -124,7 +149,7 @@ fn change(
 ) -> Result(Nil, AppError) {
   use found <- result.try(users.get_by_id(id))
   use changed <- result.try(apply(found))
-  users.save(changed) |> result.replace(Nil)
+  users.save(found, changed) |> result.replace(Nil)
 }
 
 fn hash_password(

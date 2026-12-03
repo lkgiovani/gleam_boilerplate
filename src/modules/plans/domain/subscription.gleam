@@ -1,5 +1,6 @@
 import gleam/list
 import gleam/option.{type Option, None, Some}
+import gleam/order
 import gleam/time/timestamp.{type Timestamp}
 
 /// The local state of a subscription. Gateway adapters translate their own
@@ -37,6 +38,8 @@ pub type SubscriptionSnapshot {
     cancel_at_period_end: Bool,
     canceled_at: Option(Timestamp),
     trial_end: Option(Timestamp),
+    /// When the latest gateway event applied to it happened.
+    last_event_at: Option(Timestamp),
     created_at: Timestamp,
     updated_at: Option(Timestamp),
   )
@@ -98,6 +101,7 @@ pub fn start_checkout(
     cancel_at_period_end: False,
     canceled_at: None,
     trial_end: None,
+    last_event_at: None,
     created_at: timestamp.system_time(),
     updated_at: None,
   ))
@@ -136,6 +140,73 @@ pub fn gateway_subscription_id(subscription: Subscription) -> Option(String) {
 /// The gateway customer the subscription is billed to.
 pub fn gateway_customer_id(subscription: Subscription) -> Option(String) {
   present(subscription.state.gateway_customer_id)
+}
+
+/// A canceled subscription is over: no gateway event brings it back.
+pub fn is_terminal(subscription: Subscription) -> Bool {
+  subscription.state.status == Canceled
+}
+
+/// Whether an event that happened at `occurred_at` is older than the latest
+/// one already applied. Events without a time are never stale.
+pub fn is_stale(
+  subscription: Subscription,
+  occurred_at: Option(Timestamp),
+) -> Bool {
+  case occurred_at, subscription.state.last_event_at {
+    Some(at), Some(last) -> timestamp.compare(at, last) == order.Lt
+    _, _ -> False
+  }
+}
+
+/// Remembers when the latest applied event happened.
+pub fn record_event(
+  subscription: Subscription,
+  occurred_at: Option(Timestamp),
+) -> Subscription {
+  case occurred_at {
+    None -> subscription
+    Some(_) ->
+      Subscription(
+        SubscriptionSnapshot(..subscription.state, last_event_at: occurred_at),
+      )
+  }
+}
+
+/// The gateway now bills the subscription for another plan.
+pub fn change_plan(subscription: Subscription, plan_id: Int) -> Subscription {
+  Subscription(SubscriptionSnapshot(..subscription.state, plan_id:))
+}
+
+/// Records a billing period reported late (by an event older than the latest
+/// one applied) when it ends after the one already stored. The status is left
+/// alone: newer events decided it.
+pub fn extend_period(
+  subscription: Subscription,
+  period_start: Option(Timestamp),
+  period_end: Option(Timestamp),
+) -> Subscription {
+  let state = subscription.state
+  let later = case period_end, state.current_period_end {
+    Some(new_end), Some(old_end) ->
+      timestamp.compare(new_end, old_end) == order.Gt
+    Some(_), None -> True
+    None, _ -> False
+  }
+  case later {
+    False -> subscription
+    True ->
+      Subscription(
+        SubscriptionSnapshot(
+          ..state,
+          current_period_start: option.or(
+            period_start,
+            state.current_period_start,
+          ),
+          current_period_end: period_end,
+        ),
+      )
+  }
 }
 
 /// The checkout completed. The gateway subscription reference is attached when

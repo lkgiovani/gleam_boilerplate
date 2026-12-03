@@ -12,6 +12,9 @@ pub type PlanRepository {
     save: fn(Plan) -> Result(Plan, AppError),
     get_by_id: fn(Int) -> Result(Plan, AppError),
     get_by_slug: fn(String) -> Result(Plan, AppError),
+    /// The plan a gateway price belongs to, active or not:
+    /// (gateway name, price id).
+    get_by_gateway_price_id: fn(String, String) -> Result(Plan, AppError),
     /// Active plans in catalog order (sort_order, then id).
     list_active: fn() -> Result(List(Plan), AppError),
   )

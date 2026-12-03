@@ -132,7 +132,7 @@ pub fn creating_a_taken_email_is_a_conflict_test() {
     |> send(app, _)
 
   assert response.status == 409
-  assert field(response, "message") == "email admin@example.com already in use"
+  assert field(response, "message") == "email already in use"
 }
 
 pub fn creating_without_a_name_is_a_bad_request_test() {
@@ -156,10 +156,23 @@ pub fn invalid_json_is_a_bad_request_test() {
   let response =
     simulate.request(http.Post, "/api/users")
     |> simulate.string_body("{not json")
+    |> simulate.header("content-type", "application/json")
     |> as_user(admin)
     |> send(app, _)
 
   assert response.status == 400
+}
+
+pub fn a_body_that_is_not_declared_json_is_refused_test() {
+  let app = test_app.new()
+  let admin = seed_user(app, "Admin", "admin@example.com", True)
+  let response =
+    simulate.request(http.Post, "/api/users")
+    |> simulate.string_body("{\"name\":\"Ana\",\"email\":\"ana@example.com\"}")
+    |> as_user(admin)
+    |> send(app, _)
+
+  assert response.status == 415
 }
 
 pub fn admin_gets_a_user_by_id_test() {

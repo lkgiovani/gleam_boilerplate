@@ -69,6 +69,7 @@ fn http_mapping(code: ErrorCode) -> #(Int, String) {
     error.Conflict -> #(409, "Conflict")
     error.Expired -> #(410, "Gone")
     error.FailedPrecondition -> #(412, "Precondition Failed")
+    error.UnsupportedMediaType -> #(415, "Unsupported Media Type")
     error.Validation -> #(422, "Unprocessable Entity")
     error.ResourceExhausted -> #(429, "Too Many Requests")
     error.Internal -> #(500, "Internal Server Error")

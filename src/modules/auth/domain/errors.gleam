@@ -64,6 +64,14 @@ pub fn token_revoked() -> AppError {
   error.unauthenticated("token has been revoked")
 }
 
+pub fn account_disabled() -> AppError {
+  error.unauthenticated("account disabled")
+}
+
+pub fn email_not_verified() -> AppError {
+  error.permission_denied("email not verified")
+}
+
 pub fn account_blocked(reason: String) -> AppError {
   case reason {
     "" -> error.permission_denied("account blocked")

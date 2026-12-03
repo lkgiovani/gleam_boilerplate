@@ -34,6 +34,7 @@ pub fn every_stripe_type_maps_to_a_canonical_kind_test() {
         gateway_event_id: "evt_123",
         kind:,
         raw_payload:,
+        occurred_at: _,
       )) = event_mapper.map_event(raw)
       assert raw_payload == raw
       payment_gateway.event_type(kind)
@@ -52,6 +53,7 @@ pub fn checkout_completed_carries_the_session_customer_and_subscription_test() {
         #("id", json.string("cs_1")),
         #("customer", json.string("cus_1")),
         #("subscription", json.string("sub_1")),
+        #("payment_status", json.string("paid")),
       ]),
     )
   assert event.kind
@@ -59,7 +61,59 @@ pub fn checkout_completed_carries_the_session_customer_and_subscription_test() {
       checkout_session_ref: Some("cs_1"),
       customer_ref: Some("cus_1"),
       subscription_ref: Some("sub_1"),
+      paid: True,
     )
+}
+
+pub fn a_checkout_is_paid_only_when_stripe_says_so_test() {
+  let paid = fn(event_type, fields) {
+    let assert Ok(event) =
+      event_mapper.map_event(stripe_event(event_type, fields))
+    let assert CheckoutCompleted(paid:, ..) = event.kind
+    paid
+  }
+  assert !paid("checkout.session.completed", [])
+  assert !paid("checkout.session.completed", [
+    #("payment_status", json.string("unpaid")),
+  ])
+  assert paid("checkout.session.completed", [
+    #("payment_status", json.string("no_payment_required")),
+  ])
+  assert paid("checkout.session.async_payment_succeeded", [
+    #("payment_status", json.string("paid")),
+  ])
+}
+
+pub fn events_carry_when_they_happened_test() {
+  let assert Ok(event) =
+    event_mapper.map_event(
+      "{\"id\":\"evt_1\",\"type\":\"invoice.paid\",\"created\":1767225600,\"data\":{\"object\":{}}}",
+    )
+  assert event.occurred_at == Some(timestamp.from_unix_seconds(1_767_225_600))
+}
+
+pub fn subscription_updated_carries_the_price_of_the_first_item_test() {
+  let assert Ok(event) =
+    event_mapper.map_event(
+      stripe_event("customer.subscription.updated", [
+        #("id", json.string("sub_1")),
+        #(
+          "items",
+          json.object([
+            #(
+              "data",
+              json.preprocessed_array([
+                json.object([
+                  #("price", json.object([#("id", json.string("price_basic"))])),
+                ]),
+              ]),
+            ),
+          ]),
+        ),
+      ]),
+    )
+  let assert SubscriptionUpdated(price_ref:, ..) = event.kind
+  assert price_ref == Some("price_basic")
 }
 
 pub fn invoice_paid_reads_the_subscription_at_the_top_or_under_parent_test() {
@@ -131,6 +185,7 @@ pub fn subscription_updated_carries_the_status_in_local_terms_test() {
       subscription_ref: Some("sub_1"),
       status: Some(payment_gateway.PastDue),
       cancel_at_period_end: True,
+      price_ref: None,
     )
 
   let assert Ok(deleted) =

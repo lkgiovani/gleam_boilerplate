@@ -30,16 +30,17 @@ pub fn billing(config: StripeConfig) -> PaymentGateway {
     name:,
     create_customer: fn(input) {
       use <- traced("create_customer")
-      stripe_api.post(
+      stripe_api.post_idempotent(
         key,
         "/v1/customers",
         [#("email", input.email), #("name", input.name)],
+        input.idempotency_key,
         id_field(),
       )
     },
     create_checkout_session: fn(input) {
       use <- traced("create_checkout_session")
-      stripe_api.post(
+      stripe_api.post_idempotent(
         key,
         "/v1/checkout/sessions",
         [
@@ -50,6 +51,7 @@ pub fn billing(config: StripeConfig) -> PaymentGateway {
           #("success_url", input.success_url),
           #("cancel_url", input.cancel_url),
         ],
+        input.idempotency_key,
         {
           use session_id <- decode.field("id", decode.string)
           use session_url <- nullable_text("url")
@@ -101,11 +103,30 @@ pub fn billing(config: StripeConfig) -> PaymentGateway {
           option.map(input.reason, fn(reason) { #("reason", reason) }),
         ]
         |> option.values
-      stripe_api.post(key, "/v1/refunds", form, {
-        use refund_id <- decode.field("id", decode.string)
-        use status <- nullable_text("status")
-        decode.success(RefundResult(refund_id:, status:))
-      })
+      stripe_api.post_idempotent(
+        key,
+        "/v1/refunds",
+        form,
+        input.idempotency_key,
+        {
+          use refund_id <- decode.field("id", decode.string)
+          use status <- nullable_text("status")
+          decode.success(RefundResult(refund_id:, status:))
+        },
+      )
+    },
+    get_charge_customer: fn(charge_id) {
+      use <- traced("get_charge_customer")
+      stripe_api.get(
+        key,
+        "/v1/charges/" <> segment(charge_id),
+        decode.optional_field(
+          "customer",
+          None,
+          decode.optional(decode.string),
+          decode.success,
+        ),
+      )
     },
     create_billing_portal_session: fn(input) {
       use <- traced("create_billing_portal_session")

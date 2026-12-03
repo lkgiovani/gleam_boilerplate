@@ -19,14 +19,19 @@ pub fn map_event(raw: String) -> Result(GatewayEvent, String) {
   let envelope = {
     use id <- decode.optional_field("id", "", decode.string)
     use event_type <- decode.optional_field("type", "", decode.string)
+    use created <- decode.optional_field(
+      "created",
+      None,
+      decode.optional(decode.int),
+    )
     use object <- decode.then(decode.optionally_at(
       ["data", "object"],
       dynamic.nil(),
       decode.dynamic,
     ))
-    decode.success(#(id, event_type, object))
+    decode.success(#(id, event_type, created, object))
   }
-  use #(id, event_type, object) <- result.map(
+  use #(id, event_type, created, object) <- result.map(
     json.parse(raw, envelope)
     |> result.replace_error("stripe: invalid event payload"),
   )
@@ -34,6 +39,7 @@ pub fn map_event(raw: String) -> Result(GatewayEvent, String) {
     gateway_event_id: id,
     kind: kind(event_type, object),
     raw_payload: raw,
+    occurred_at: option.map(created, timestamp.from_unix_seconds),
   )
 }
 
@@ -54,12 +60,14 @@ pub fn map_subscription_status(stripe_status: String) -> Option(GatewayStatus) {
 
 fn kind(event_type: String, object: Dynamic) -> EventKind {
   case event_type {
+    // A session paid by a delayed method completes with payment_status
+    // "unpaid"; "async_payment_succeeded" follows when the money arrives.
     "checkout.session.completed" ->
-      CheckoutCompleted(
-        checkout_session_ref: text(object, ["id"]),
-        customer_ref: text(object, ["customer"]),
-        subscription_ref: text(object, ["subscription"]),
-      )
+      checkout(object, case text(object, ["payment_status"]) {
+        Some("paid") | Some("no_payment_required") -> True
+        _ -> False
+      })
+    "checkout.session.async_payment_succeeded" -> checkout(object, True)
     "invoice.paid" ->
       PaymentSucceeded(
         subscription_ref: invoice_subscription(object),
@@ -83,11 +91,34 @@ fn kind(event_type: String, object: Dynamic) -> EventKind {
           decode.bool,
         )
           == Some(True),
+        price_ref: subscription_price(object),
       )
     "customer.subscription.deleted" ->
       SubscriptionCanceled(subscription_ref: text(object, ["id"]))
     _ -> Unknown
   }
+}
+
+fn checkout(session: Dynamic, paid: Bool) -> EventKind {
+  CheckoutCompleted(
+    checkout_session_ref: text(session, ["id"]),
+    customer_ref: text(session, ["customer"]),
+    subscription_ref: text(session, ["subscription"]),
+    paid:,
+  )
+}
+
+/// The price of the first item: the plan the subscription bills now.
+fn subscription_price(subscription: Dynamic) -> Option(String) {
+  let first_price =
+    decode.at(["items", "data"], decode.list(decode.dynamic))
+    |> decode.map(fn(items) {
+      case items {
+        [first, ..] -> text(first, ["price", "id"])
+        [] -> None
+      }
+    })
+  decode.run(subscription, first_price) |> result.unwrap(None)
 }
 
 /// The subscription an invoice belongs to. Since the 2025 "basil" API it lives

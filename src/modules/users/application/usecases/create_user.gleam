@@ -13,6 +13,6 @@ pub fn execute(
   input: CreateUserInput,
 ) -> Result(UserOutput, AppError) {
   use new_user <- result.try(user.create(input.name, input.email))
-  use _ <- result.try(ensure_email_available(users, input.email))
+  use _ <- result.try(ensure_email_available(users, user.email(new_user)))
   users.add(new_user) |> result.map(mappers.to_user_output)
 }

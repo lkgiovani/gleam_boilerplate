@@ -8,6 +8,7 @@ import gleam/http/request
 import gleam/httpc
 import gleam/int
 import gleam/json
+import gleam/list
 import gleam/result
 import gleam/string
 import gleam/uri
@@ -22,7 +23,27 @@ pub fn post(
   form: List(#(String, String)),
   decoder: Decoder(a),
 ) -> Result(a, String) {
-  send(secret_key, http.Post, path, form, decoder)
+  send(secret_key, http.Post, path, form, [], decoder)
+}
+
+/// A POST that creates something. Stripe performs a request with a key it
+/// already saw (in the last 24 hours) only once and answers the repeat with
+/// the first result.
+pub fn post_idempotent(
+  secret_key: String,
+  path: String,
+  form: List(#(String, String)),
+  idempotency_key: String,
+  decoder: Decoder(a),
+) -> Result(a, String) {
+  send(
+    secret_key,
+    http.Post,
+    path,
+    form,
+    [#("idempotency-key", idempotency_key)],
+    decoder,
+  )
 }
 
 pub fn get(
@@ -30,7 +51,7 @@ pub fn get(
   path: String,
   decoder: Decoder(a),
 ) -> Result(a, String) {
-  send(secret_key, http.Get, path, [], decoder)
+  send(secret_key, http.Get, path, [], [], decoder)
 }
 
 pub fn delete(
@@ -38,7 +59,7 @@ pub fn delete(
   path: String,
   decoder: Decoder(a),
 ) -> Result(a, String) {
-  send(secret_key, http.Delete, path, [], decoder)
+  send(secret_key, http.Delete, path, [], [], decoder)
 }
 
 /// A path segment taken from an id (`/v1/subscriptions/<id>`).
@@ -51,9 +72,10 @@ fn send(
   method: Method,
   path: String,
   form: List(#(String, String)),
+  headers: List(#(String, String)),
   decoder: Decoder(a),
 ) -> Result(a, String) {
-  // The app starts without Stripe credentials; only billing calls fail.
+  // Boot refuses an empty key; this only guards direct use.
   use <- bool.guard(
     secret_key == "",
     Error("stripe: STRIPE_SECRET_KEY is not configured"),
@@ -67,6 +89,9 @@ fn send(
     |> request.set_header("authorization", "Bearer " <> secret_key)
     |> request.set_header("content-type", "application/x-www-form-urlencoded")
     |> request.set_body(uri.query_to_string(form))
+    |> list.fold(headers, _, fn(req, header) {
+      request.set_header(req, header.0, header.1)
+    })
 
   use response <- result.try(
     httpc.configure()

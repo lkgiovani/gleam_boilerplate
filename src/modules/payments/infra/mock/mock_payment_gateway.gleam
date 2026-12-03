@@ -1,7 +1,8 @@
 //// A programmable in-memory gateway for tests and for running the app without
-//// gateway credentials. It records every call; tests preload the results (or
-//// failures) they need. Webhooks are rejected until `set_next_event`, so it
-//// never accepts unsigned events by accident.
+//// gateway credentials (never in production: the configuration refuses it).
+//// It records the latest calls; tests preload the results (or failures) they
+//// need. Webhooks are rejected until `set_next_event`, so it never accepts
+//// unsigned events by accident.
 ////
 //// The state lives in an actor because the gateway functions are called from
 //// the request processes.
@@ -24,6 +25,9 @@ pub const name = "mock"
 
 pub const signature_header = "Mock-Signature"
 
+/// How many calls it remembers: a long-running app does not grow forever.
+pub const max_recorded_calls = 100
+
 /// A call the gateway received, with its input.
 pub type Call {
   CreateCustomer(CreateCustomerInput)
@@ -32,6 +36,7 @@ pub type Call {
   GetSubscriptionStatus(String)
   UpdatePaymentMethod(UpdatePaymentMethodInput)
   RefundPayment(RefundInput)
+  GetChargeCustomer(String)
   CreateBillingPortalSession(CreatePortalInput)
   ParseEvent(payload: String, signature: String)
 }
@@ -47,6 +52,7 @@ type State {
     next_event: Option(GatewayEvent),
     subscription_status: StatusSnapshot,
     refund_result: RefundResult,
+    charge_customer: Option(String),
     portal_result: PortalResult,
     failures: Dict(String, String),
   )
@@ -73,6 +79,7 @@ pub fn start(gateway_name: String) -> Mock {
         cancel_at_period_end: False,
       ),
       refund_result: RefundResult(refund_id: "re_mock_123", status: "succeeded"),
+      charge_customer: None,
       portal_result: PortalResult(
         url: "https://billing.example.com/mock/portal",
       ),
@@ -115,6 +122,10 @@ pub fn billing(mock: Mock) -> PaymentGateway {
       use state <- record(mock, RefundPayment(input))
       state.refund_result
     },
+    get_charge_customer: fn(charge_id) {
+      use state <- record(mock, GetChargeCustomer(charge_id))
+      state.charge_customer
+    },
     create_billing_portal_session: fn(input) {
       use state <- record(mock, CreateBillingPortalSession(input))
       state.portal_result
@@ -153,6 +164,11 @@ pub fn set_next_event(mock: Mock, event: GatewayEvent) -> Nil {
   update(mock, fn(state) { State(..state, next_event: Some(event)) })
 }
 
+/// The customer every charge belongs to from now on (none by default).
+pub fn set_charge_customer(mock: Mock, customer_id: String) -> Nil {
+  update(mock, fn(state) { State(..state, charge_customer: Some(customer_id)) })
+}
+
 pub fn set_subscription_status(mock: Mock, status: StatusSnapshot) -> Nil {
   update(mock, fn(state) { State(..state, subscription_status: status) })
 }
@@ -165,7 +181,7 @@ pub fn fail(mock: Mock, operation: String, reason: String) -> Nil {
   })
 }
 
-/// Every call received so far, oldest first.
+/// The latest calls received (up to `max_recorded_calls`), oldest first.
 pub fn calls(mock: Mock) -> List(Call) {
   actor.call(mock.subject, 1000, Get).calls |> list.reverse
 }
@@ -184,7 +200,11 @@ fn record(mock: Mock, call: Call, result: fn(State) -> a) -> Result(a, String) {
 fn handle(state: State, message: Message) -> actor.Next(State, Message) {
   case message {
     Record(call:, reply:) -> {
-      let recorded = State(..state, calls: [call, ..state.calls])
+      let recorded =
+        State(
+          ..state,
+          calls: list.take([call, ..state.calls], max_recorded_calls),
+        )
       case dict.get(state.failures, operation(call)) {
         Ok(reason) -> {
           process.send(reply, Error(reason))
@@ -219,6 +239,7 @@ fn operation(call: Call) -> String {
     GetSubscriptionStatus(_) -> "get_subscription_status"
     UpdatePaymentMethod(_) -> "update_payment_method"
     RefundPayment(_) -> "refund_payment"
+    GetChargeCustomer(_) -> "get_charge_customer"
     CreateBillingPortalSession(_) -> "create_billing_portal_session"
     ParseEvent(..) -> "parse_event"
   }

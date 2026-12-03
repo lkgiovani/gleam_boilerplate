@@ -1,6 +1,8 @@
 import gleam/int
 import gleam/list
 import gleam/option.{None, Some}
+import gleam/string
+import gleam/time/duration
 import gleam/time/timestamp
 import modules/payments/infra/mock/mock_payment_gateway.{type Mock}
 import modules/plans/application/dto.{
@@ -71,6 +73,7 @@ fn accounts() -> accounts.Accounts {
       last_access: None,
       created_at: timestamp.system_time(),
       updated_at: None,
+      token_version: 0,
     )
   Accounts(
     register: fn(_) { Error(error.internal("unused")) },
@@ -81,6 +84,7 @@ fn accounts() -> accounts.Accounts {
     change_password: fn(_, _, _) { Error(error.internal("unused")) },
     reset_password: fn(_, _) { Error(error.internal("unused")) },
     record_access: fn(_, _) { Error(error.internal("unused")) },
+    revoke_sessions: fn(_) { Error(error.internal("unused")) },
   )
 }
 
@@ -91,6 +95,7 @@ fn subscribe_deps(h: Harness) -> subscribe.Deps {
     customers: in_memory_plans.billing_customer_repository(h.tables),
     accounts: accounts(),
     gateway: mock_payment_gateway.billing(h.gateway),
+    is_allowed_return_url: fn(url) { string.starts_with(url, "http://x/") },
   )
 }
 
@@ -186,6 +191,7 @@ fn webhook_deps(h: Harness) -> handle_webhook.Deps {
     handle_webhook.Stores(
       subscriptions: in_memory_plans.subscription_repository(h.tables),
       events: in_memory_plans.payment_event_repository(h.tables),
+      plans: in_memory_plans.plan_repository(h.tables),
     )
   handle_webhook.Deps(
     events: stores.events,
@@ -201,6 +207,7 @@ fn webhook_deps(h: Harness) -> handle_webhook.Deps {
     },
     log_info: fn(_) { Nil },
     log_warning: fn(_) { Nil },
+    gateway: mock_payment_gateway.billing(h.gateway),
   )
 }
 
@@ -209,7 +216,12 @@ fn deliver(deps: handle_webhook.Deps, id: String, kind: EventKind) {
     deps,
     HandleWebhookInput(
       gateway_name: "stripe",
-      event: GatewayEvent(gateway_event_id: id, kind:, raw_payload: "{}"),
+      event: GatewayEvent(
+        gateway_event_id: id,
+        kind:,
+        raw_payload: "{}",
+        occurred_at: None,
+      ),
     ),
   )
 }
@@ -219,6 +231,7 @@ fn completed(session: String, customer: String, sub: String) -> EventKind {
     checkout_session_ref: Some(session),
     customer_ref: Some(customer),
     subscription_ref: Some(sub),
+    paid: True,
   )
 }
 
@@ -265,6 +278,7 @@ pub fn without_a_session_the_customer_open_checkout_is_activated_test() {
       checkout_session_ref: None,
       customer_ref: Some("cus_mock_ana@example.com"),
       subscription_ref: Some("sub_legacy"),
+      paid: True,
     )
   assert deliver(webhook_deps(h), "evt_1", kind) == Ok(Nil)
 
@@ -311,6 +325,7 @@ pub fn a_failed_event_stays_unprocessed_and_the_retry_applies_it_test() {
           Error(error.internal("db operation on Subscription failed"))
         }),
         events: in_memory_plans.payment_event_repository(h.tables),
+        plans: in_memory_plans.plan_repository(h.tables),
       ))
     })
   let failed_kind =
@@ -344,6 +359,7 @@ pub fn subscription_updated_syncs_status_and_cancel_at_period_end_test() {
       subscription_ref: Some("sub_1"),
       status: Some(payment_gateway.Trialing),
       cancel_at_period_end: True,
+      price_ref: None,
     )
   assert deliver(deps, "evt_2", updated) == Ok(Nil)
 
@@ -484,4 +500,206 @@ pub fn feature_access_requires_an_active_subscription_with_the_feature_test() {
   assert check("export")
     == Ok(CheckFeatureAccessOutput(subscription_id: 1, plan_slug: "pro"))
   assert check("api") == Error(errors.feature_not_in_plan("api"))
+}
+
+// Hardening of the webhook and of the checkout
+
+fn deliver_at(
+  deps: handle_webhook.Deps,
+  id: String,
+  kind: EventKind,
+  seconds: Int,
+) {
+  handle_webhook.execute(
+    deps,
+    HandleWebhookInput(
+      gateway_name: "stripe",
+      event: GatewayEvent(
+        gateway_event_id: id,
+        kind:,
+        raw_payload: "{}",
+        occurred_at: Some(timestamp.from_unix_seconds(seconds)),
+      ),
+    ),
+  )
+}
+
+pub fn an_unpaid_checkout_grants_nothing_test() {
+  let h = harness()
+  add_plan(h, "pro", Some("price_pro"))
+  let assert Ok(_) = checkout(h, 1, "pro")
+
+  let unpaid =
+    CheckoutCompleted(
+      checkout_session_ref: Some("cs_mock_session_123"),
+      customer_ref: None,
+      subscription_ref: Some("sub_1"),
+      paid: False,
+    )
+  assert deliver(webhook_deps(h), "evt_1", unpaid) == Ok(Nil)
+
+  let assert [pending] = subscriptions(h)
+  assert subscription.status(pending) == subscription.Incomplete
+}
+
+pub fn an_event_older_than_the_last_one_applied_changes_nothing_test() {
+  let h = harness()
+  add_plan(h, "pro", Some("price_pro"))
+  let assert Ok(_) = checkout(h, 1, "pro")
+  let deps = webhook_deps(h)
+  let assert Ok(_) =
+    deliver_at(
+      deps,
+      "evt_1",
+      completed("cs_mock_session_123", "", "sub_1"),
+      100,
+    )
+
+  // Paid at 300, then a failure from 200 arrives late.
+  let paid =
+    PaymentSucceeded(
+      subscription_ref: Some("sub_1"),
+      current_period_start: None,
+      current_period_end: Some(timestamp.from_unix_seconds(5000)),
+      amount_cents: None,
+      currency: None,
+    )
+  let assert Ok(_) = deliver_at(deps, "evt_3", paid, 300)
+  let late_failure =
+    PaymentFailed(subscription_ref: Some("sub_1"), failure_reason: None)
+  assert deliver_at(deps, "evt_2", late_failure, 200) == Ok(Nil)
+
+  let assert [active] = subscriptions(h)
+  assert subscription.status(active) == subscription.Active
+  assert event(h, "evt_2").processed
+}
+
+pub fn a_canceled_subscription_stays_canceled_test() {
+  let h = harness()
+  subscribed(h)
+  let deps = webhook_deps(h)
+  let assert Ok(_) =
+    deliver(
+      deps,
+      "evt_2",
+      payment_gateway.SubscriptionCanceled(Some("sub_live")),
+    )
+
+  let revived =
+    SubscriptionUpdated(
+      subscription_ref: Some("sub_live"),
+      status: Some(payment_gateway.Active),
+      cancel_at_period_end: False,
+      price_ref: None,
+    )
+  assert deliver(deps, "evt_3", revived) == Ok(Nil)
+
+  let assert [canceled] = subscriptions(h)
+  assert subscription.status(canceled) == subscription.Canceled
+}
+
+pub fn a_plan_change_at_the_gateway_moves_the_subscription_test() {
+  let h = harness()
+  subscribed(h)
+  let basic = add_plan(h, "basic", Some("price_basic"))
+
+  let changed =
+    SubscriptionUpdated(
+      subscription_ref: Some("sub_live"),
+      status: Some(payment_gateway.Active),
+      cancel_at_period_end: False,
+      price_ref: Some("price_basic"),
+    )
+  assert deliver(webhook_deps(h), "evt_2", changed) == Ok(Nil)
+
+  let assert [moved] = subscriptions(h)
+  assert subscription.plan_id(moved) == basic
+}
+
+pub fn a_second_paid_checkout_is_canceled_at_the_gateway_test() {
+  let h = harness()
+  add_plan(h, "pro", Some("price_pro"))
+  mock_payment_gateway.set_next_checkout_session_id(h.gateway, "cs_a")
+  let assert Ok(_) = checkout(h, 1, "pro")
+  mock_payment_gateway.set_next_checkout_session_id(h.gateway, "cs_b")
+  let assert Ok(_) = checkout(h, 1, "pro")
+  let deps = webhook_deps(h)
+
+  let assert Ok(_) = deliver(deps, "evt_1", completed("cs_a", "", "sub_a"))
+  assert deliver(deps, "evt_2", completed("cs_b", "", "sub_b")) == Ok(Nil)
+
+  let assert [first, second] = subscriptions(h)
+  assert subscription.status(first) == subscription.Active
+  assert subscription.status(second) == subscription.Canceled
+  assert list.contains(
+    mock_payment_gateway.calls(h.gateway),
+    mock_payment_gateway.CancelSubscription("sub_b"),
+  )
+}
+
+pub fn an_inactive_plan_cannot_be_bought_test() {
+  let h = harness()
+  let id = add_plan(h, "old", Some("price_old"))
+  let plans = in_memory_plans.plan_repository(h.tables)
+  let assert Ok(found) = plans.get_by_id(id)
+  let assert Ok(_) = plans.save(plan.deactivate(found))
+
+  assert checkout(h, 1, "old") == Error(errors.plan_not_found())
+  assert mock_payment_gateway.calls(h.gateway) == []
+}
+
+pub fn the_gateway_returns_users_only_to_allowed_urls_test() {
+  let h = harness()
+  add_plan(h, "pro", Some("price_pro"))
+  let result =
+    subscribe.execute(
+      subscribe_deps(h),
+      SubscribeInput(
+        user_id: 1,
+        plan_slug: "pro",
+        success_url: "https://evil.example/ok",
+        cancel_url: "http://x/c",
+      ),
+    )
+  assert result == Error(errors.return_url_not_allowed())
+  assert mock_payment_gateway.calls(h.gateway) == []
+}
+
+pub fn gateway_creations_carry_idempotency_keys_test() {
+  let h = harness()
+  add_plan(h, "pro", Some("price_pro"))
+  let assert Ok(_) = checkout(h, 1, "pro")
+
+  let assert [
+    mock_payment_gateway.CreateCustomer(customer),
+    mock_payment_gateway.CreateCheckoutSession(session),
+  ] = mock_payment_gateway.calls(h.gateway)
+  assert customer.idempotency_key == "customer-1"
+  assert string.starts_with(session.idempotency_key, "checkout-1-")
+}
+
+pub fn stale_checkouts_expire_test() {
+  let h = harness()
+  add_plan(h, "pro", Some("price_pro"))
+  let assert Ok(_) = checkout(h, 1, "pro")
+  let repository = in_memory_plans.subscription_repository(h.tables)
+
+  let an_hour_ago = timestamp.add(timestamp.system_time(), duration.hours(-1))
+  assert repository.expire_incomplete_before(an_hour_ago) == Ok(0)
+  let in_an_hour = timestamp.add(timestamp.system_time(), duration.hours(1))
+  assert repository.expire_incomplete_before(in_an_hour) == Ok(1)
+  let assert [expired] = subscriptions(h)
+  assert subscription.status(expired) == subscription.Expired
+}
+
+pub fn the_mock_remembers_a_bounded_number_of_calls_test() {
+  let h = harness()
+  let billing = mock_payment_gateway.billing(h.gateway)
+  list.repeat(Nil, mock_payment_gateway.max_recorded_calls + 20)
+  |> list.each(fn(_) {
+    let _ = billing.cancel_subscription("sub")
+    Nil
+  })
+  assert list.length(mock_payment_gateway.calls(h.gateway))
+    == mock_payment_gateway.max_recorded_calls
 }

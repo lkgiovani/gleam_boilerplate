@@ -1,0 +1,8 @@
+# Kept out of the build context: secrets, local builds and history.
+.env
+.env.*
+!.env.example
+build
+.git
+.github
+test

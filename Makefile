@@ -16,7 +16,7 @@ test:
 test-db:
 	docker compose exec -T postgres sh -c "psql -U postgres -tAc \"SELECT 1 FROM pg_database WHERE datname = 'boilerplate_test'\" | grep -q 1 || createdb -U postgres boilerplate_test"
 	docker compose run --rm -e FLYWAY_URL=jdbc:postgresql://postgres:5432/boilerplate_test flyway migrate
-	TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5433/boilerplate_test gleam test
+	TEST_DATABASE_URL=postgres://postgres:$${POSTGRES_PASSWORD}@localhost:5433/boilerplate_test gleam test
 
 check:
 	gleam format --check src test
@@ -37,9 +37,12 @@ migrate:
 migrate-info:
 	docker compose run --rm flyway info
 
+# The email reaches psql as a variable (:'email' quotes it as a literal); it is
+# never pasted into the SQL text. Usage: make promote-admin EMAIL=ana@example.com
 promote-admin:
-	docker compose exec postgres psql -U postgres -d boilerplate -c \
-	  "UPDATE users SET admin = true WHERE email = '$(EMAIL)' RETURNING id, email, admin"
+	@test -n "$$EMAIL" || { echo "usage: make promote-admin EMAIL=user@example.com" >&2; exit 1; }
+	printf '%s\n' "UPDATE users SET admin = true WHERE email = lower(btrim(:'email')) RETURNING id, email, admin;" \
+	  | docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U postgres -d boilerplate -v email="$$EMAIL"
 
 start:
 	docker compose up -d --build

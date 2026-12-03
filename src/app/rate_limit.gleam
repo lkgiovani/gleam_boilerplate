@@ -1,61 +1,41 @@
-//// Per-IP rate limit, as the TypeScript service configures it: 100 requests
-//// per minute per client address, counted in memory (ETS, one table per
-//// app). Every response says how much is left; past the limit the answer is
-//// 429.
+//// The global per-IP rate limit: every client address gets a request budget
+//// per window (100 per minute by default), counted in memory. Every response
+//// says how much is left; past the limit the answer is 429. The stricter
+//// limits of the auth routes live with those routes.
 
 import gleam/http/response
 import gleam/int
-import shared/domain/error
+import shared/infra/http/rate_limiter.{type Limit, type RateLimiter, Limit}
 import shared/infra/http/request
-import shared/infra/http/response as http_response
 import wisp.{type Request, type Response}
 
-pub opaque type RateLimiter {
-  RateLimiter(table: Table, max: Int, window_ms: Int)
+pub opaque type GlobalLimit {
+  GlobalLimit(limiter: RateLimiter, limit: Limit)
 }
 
-type Table
-
-pub fn new(max max: Int, window_ms window_ms: Int) -> RateLimiter {
-  RateLimiter(table: new_table(), max:, window_ms:)
+pub fn new(max max: Int, window_ms window_ms: Int) -> GlobalLimit {
+  GlobalLimit(limiter: rate_limiter.new(), limit: Limit(max:, window_ms:))
 }
 
 pub fn limit(
   req: Request,
-  limiter: RateLimiter,
+  global: GlobalLimit,
   next: fn() -> Response,
 ) -> Response {
-  let #(count, reset_ms) =
-    hit(limiter.table, request.client_ip(req), limiter.window_ms)
-  let reset_seconds = { reset_ms + 999 } / 1000
-  let response = case count > limiter.max {
-    False -> next()
-    True ->
-      error.resource_exhausted(
-        "Rate limit exceeded, retry in " <> describe(limiter.window_ms),
-      )
-      |> http_response.error
-      |> response.set_header("retry-after", int.to_string(reset_seconds))
+  let outcome =
+    rate_limiter.hit(global.limiter, request.client_ip(req), global.limit)
+  let response = case outcome.allowed {
+    True -> next()
+    False -> rate_limiter.too_many_requests(global.limit, outcome)
   }
   response
-  |> response.set_header("x-ratelimit-limit", int.to_string(limiter.max))
+  |> response.set_header("x-ratelimit-limit", int.to_string(global.limit.max))
   |> response.set_header(
     "x-ratelimit-remaining",
-    int.to_string(int.max(limiter.max - count, 0)),
+    int.to_string(outcome.remaining),
   )
-  |> response.set_header("x-ratelimit-reset", int.to_string(reset_seconds))
+  |> response.set_header(
+    "x-ratelimit-reset",
+    int.to_string(outcome.reset_seconds),
+  )
 }
-
-fn describe(window_ms: Int) -> String {
-  case window_ms % 60_000, window_ms / 60_000 {
-    0, 1 -> "1 minute"
-    0, minutes -> int.to_string(minutes) <> " minutes"
-    _, _ -> int.to_string(window_ms / 1000) <> " seconds"
-  }
-}
-
-@external(erlang, "rate_limit_ffi", "new")
-fn new_table() -> Table
-
-@external(erlang, "rate_limit_ffi", "hit")
-fn hit(table: Table, key: String, window_ms: Int) -> #(Int, Int)

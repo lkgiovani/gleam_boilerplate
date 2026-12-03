@@ -1,4 +1,5 @@
 import gleam/bool
+import gleam/int
 import gleam/result
 import gleam/time/timestamp
 import modules/auth/application/dto.{type ForgotPasswordInput}
@@ -19,9 +20,14 @@ pub type Deps {
     accounts: Accounts,
     verifications: VerificationTokenRepository,
     mailer: VerificationMailer,
+    log_warning: fn(String) -> Nil,
   )
 }
 
+/// Emails a reset link when the account exists. The answer is the same
+/// whether it does or not, including when the email cannot be sent, so the
+/// endpoint never tells which emails are registered. A new link replaces the
+/// pending ones.
 pub fn execute(
   deps: Deps,
   input: ForgotPasswordInput,
@@ -35,20 +41,36 @@ pub fn execute(
         False -> Error(err)
       }
     Ok(account) -> {
+      use <- bool.guard(!account.active, Ok(Nil))
+      let now = timestamp.system_time()
       let reset_token = tokens.new_secure_token()
-      use _ <- result.try(
+      use _ <- result.try(deps.verifications.invalidate_password_reset_tokens(
+        account.id,
+        now,
+      ))
+      use _ <- result.map(
         deps.verifications.add_password_reset_token(password_reset_token.create(
           account.id,
           account.email,
           reset_token,
-          timestamp.system_time(),
+          now,
         )),
       )
-      deps.mailer.send_password_reset(
-        Recipient(name: account.name, email: account.email),
-        reset_token,
-      )
-      |> result.map_error(errors.failed_to_send_reset_email)
+      case
+        deps.mailer.send_password_reset(
+          Recipient(name: account.name, email: account.email),
+          reset_token,
+        )
+      {
+        Ok(Nil) -> Nil
+        Error(reason) ->
+          deps.log_warning(
+            "failed to send reset email user_id="
+            <> int.to_string(account.id)
+            <> " err="
+            <> reason,
+          )
+      }
     }
   }
 }

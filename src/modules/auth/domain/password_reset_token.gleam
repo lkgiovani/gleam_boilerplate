@@ -2,6 +2,7 @@ import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/time/timestamp.{type Timestamp}
 import modules/auth/domain/single_use
+import modules/auth/domain/tokens
 import shared/domain/error.{type AppError}
 
 pub type PasswordResetSnapshot {
@@ -9,7 +10,8 @@ pub type PasswordResetSnapshot {
     id: Int,
     user_id: Int,
     email: String,
-    token: String,
+    /// SHA-256 of the token sent by email: the token itself is never stored.
+    token_hash: String,
     expires_at: Timestamp,
     used: Bool,
     used_at: Option(Timestamp),
@@ -21,17 +23,18 @@ pub opaque type PasswordResetToken {
   PasswordResetToken(state: PasswordResetSnapshot)
 }
 
+/// `raw_token` is the secret sent by email; only its hash is kept.
 pub fn create(
   user_id: Int,
   email: String,
-  token: String,
+  raw_token: String,
   now: Timestamp,
 ) -> PasswordResetToken {
   PasswordResetToken(PasswordResetSnapshot(
     id: 0,
     user_id:,
     email:,
-    token:,
+    token_hash: tokens.hash_token(raw_token),
     expires_at: timestamp.add(now, single_use.password_reset_ttl()),
     used: False,
     used_at: None,

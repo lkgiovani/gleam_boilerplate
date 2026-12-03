@@ -3,6 +3,7 @@ import app/cors
 import app/docs
 import app/http_telemetry
 import app/rate_limit
+import app/security_headers
 import gleam/http.{Get}
 import modules/auth/infra/http/auth_routes
 import modules/health/infra/http/health_controller
@@ -15,14 +16,16 @@ import wisp.{type Request, type Response}
 pub fn handle_request(req: Request, ctx: Context) -> Response {
   use <- http_telemetry.observe(req, ctx.routes)
   use <- wisp.log_request(req)
+  use <- security_headers.apply(ctx.production)
   use <- wisp.rescue_crashes
   use req <- wisp.handle_head(req)
-  use <- cors.handle(req)
+  use <- cors.handle(req, ctx.cors_allowed_origins)
   use <- rate_limit.limit(req, ctx.rate_limiter)
 
   case req.method, wisp.path_segments(req) {
-    Get, ["docs"] -> docs.ui(ctx.service_name)
-    Get, ["docs", "json"] -> docs.document(ctx.service_name, ctx.version)
+    Get, ["docs"] if ctx.docs_enabled -> docs.ui(ctx.service_name)
+    Get, ["docs", "json"] if ctx.docs_enabled ->
+      docs.document(ctx.service_name, ctx.version)
     Get, ["health"] -> health_controller.check_health(ctx.health)
     Get, ["ready"] -> health_controller.check_ready(ctx.health)
     _, ["auth", ..rest] ->

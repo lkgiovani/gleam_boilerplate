@@ -15,6 +15,7 @@ pub fn to_account(account_user: User) -> Account {
     source: s.source,
     metadata: s.metadata,
     last_access: s.last_access,
+    token_version: s.token_version,
     created_at: s.created_at,
     updated_at: s.updated_at,
   )

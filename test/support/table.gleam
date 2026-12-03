@@ -9,6 +9,7 @@ pub opaque type Table(a) {
 type Message(a) {
   Put(key: String, value: a, reply: Subject(Nil))
   Get(key: String, reply: Subject(Result(a, Nil)))
+  Delete(key: String, reply: Subject(Nil))
   All(reply: Subject(List(a)))
   NextId(reply: Subject(Int))
   Snapshot(reply: Subject(State(a)))
@@ -35,6 +36,11 @@ pub fn put(table: Table(a), key: String, value: a) -> Nil {
 pub fn get(table: Table(a), key: String) -> Result(a, Nil) {
   let Table(subject) = table
   actor.call(subject, 1000, Get(key, _))
+}
+
+pub fn delete(table: Table(a), key: String) -> Nil {
+  let Table(subject) = table
+  actor.call(subject, 1000, Delete(key, _))
 }
 
 pub fn values(table: Table(a)) -> List(a) {
@@ -65,6 +71,10 @@ fn handle(
     Get(key:, reply:) -> {
       process.send(reply, dict.get(state.rows, key))
       actor.continue(state)
+    }
+    Delete(key:, reply:) -> {
+      process.send(reply, Nil)
+      actor.continue(State(..state, rows: dict.delete(state.rows, key)))
     }
     All(reply:) -> {
       process.send(reply, dict.values(state.rows))

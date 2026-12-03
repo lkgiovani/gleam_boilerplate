@@ -35,9 +35,13 @@ pub fn the_selected_adapter_serves_both_ports_test() {
   assert mock.webhooks.signature_header == "Mock-Signature"
 }
 
-pub fn stripe_starts_without_credentials_and_fails_only_on_use_test() {
+pub fn the_stripe_client_refuses_to_call_without_a_key_test() {
   let gateway = stripe_gateway.billing(stripe_config)
-  assert gateway.create_customer(CreateCustomerInput(email: "a@b.c", name: "A"))
+  assert gateway.create_customer(CreateCustomerInput(
+      email: "a@b.c",
+      name: "A",
+      idempotency_key: "key-1",
+    ))
     == Error("stripe: STRIPE_SECRET_KEY is not configured")
 }
 
@@ -89,12 +93,14 @@ pub fn the_mock_records_calls_scripts_results_and_rejects_webhooks_until_program
       price_id: "p",
       success_url: "s",
       cancel_url: "x",
+      idempotency_key: "key-2",
     )
   mock_payment_gateway.set_next_checkout_session_id(mock, "cs_custom")
 
   assert billing.create_customer(CreateCustomerInput(
       email: "a@example.com",
       name: "A",
+      idempotency_key: "key-1",
     ))
     == Ok("cus_mock_a@example.com")
   let assert Ok(first) = billing.create_checkout_session(checkout)
@@ -111,6 +117,7 @@ pub fn the_mock_records_calls_scripts_results_and_rejects_webhooks_until_program
       charge_id: "ch_1",
       amount_cents: None,
       reason: None,
+      idempotency_key: "key-3",
     ))
     == Error("declined")
 }

@@ -50,6 +50,7 @@ fn issue(config: JwtConfig, identity: TokenIdentity) -> IssuedTokens {
         #("email", json.string(identity.email)),
         #("admin", json.bool(identity.admin)),
         #("email_verified", json.bool(identity.email_verified)),
+        #("ver", json.int(identity.token_version)),
         #("exp", json.int(now + access_lifetime)),
         #("jti", json.string(tokens.new_id())),
         ..registered
@@ -92,6 +93,7 @@ fn access_claims() -> Decoder(TokenClaims) {
   use email <- decode.field("email", decode.string)
   use admin <- decode.field("admin", decode.bool)
   use email_verified <- decode.field("email_verified", decode.bool)
+  use token_version <- decode.field("ver", decode.int)
   use token_id <- decode.field("jti", decode.string)
   use expires_at <- decode.field("exp", jwt.numeric_date())
   decode.success(TokenClaims(
@@ -99,6 +101,7 @@ fn access_claims() -> Decoder(TokenClaims) {
     email:,
     admin:,
     email_verified:,
+    token_version:,
     token_id:,
     expires_at: timestamp.from_unix_seconds(expires_at),
   ))

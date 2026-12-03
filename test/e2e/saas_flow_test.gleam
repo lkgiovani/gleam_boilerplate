@@ -35,19 +35,22 @@ fn register(app: TestApp, name: String, email: String) {
   |> send(app, _)
 }
 
+/// Confirms the address with the emailed token: the page of the link submits
+/// it with a POST.
+fn confirm(app: TestApp, email: String) -> wisp.Response {
+  let token = auth_fakes.last_token(app.outbox, "confirmation", email)
+  post("/auth/confirm-email", [#("token", json.string(token))]) |> send(app, _)
+}
+
 pub fn register_confirm_plan_checkout_webhook_subscribed_logout_test() {
   let app = test_app.new()
 
-  // 1. Sign up: account + first session + confirmation email.
+  // 1. Sign up: account + confirmation email, no session yet.
   let registered = register(app, "Ada", "ada@example.com")
   assert registered.status == 201
 
   // 2. Confirm the email with the token that was sent.
-  let token =
-    auth_fakes.last_token(app.outbox, "confirmation", "ada@example.com")
-  let confirmed =
-    simulate.request(http.Get, "/auth/confirm-email?token=" <> token)
-    |> send(app, _)
+  let confirmed = confirm(app, "ada@example.com")
   assert confirmed.status == 200
 
   // 3. Sign in.
@@ -60,11 +63,13 @@ pub fn register_confirm_plan_checkout_webhook_subscribed_logout_test() {
   // 4. An administrator (promoted in the database: there is no API for that)
   // creates a paid plan.
   let assert 201 = register(app, "Root", "root@example.com").status
+  let assert 200 = confirm(app, "root@example.com").status
   let assert Ok(root_user) = app.users.get_by_email("root@example.com")
   let assert Ok(_) =
-    app.users.save(user.restore(
-      UserSnapshot(..user.snapshot(root_user), admin: True),
-    ))
+    app.users.save(
+      root_user,
+      user.restore(UserSnapshot(..user.snapshot(root_user), admin: True)),
+    )
   let root = login(app, "root@example.com")
 
   let plan_body = [
@@ -108,8 +113,10 @@ pub fn register_confirm_plan_checkout_webhook_subscribed_logout_test() {
         checkout_session_ref: Some("cs_ada"),
         customer_ref: Some("cus_mock_ada@example.com"),
         subscription_ref: Some("sub_ada"),
+        paid: True,
       ),
       raw_payload: "{\"id\":\"evt_1\"}",
+      occurred_at: option.None,
     ),
   )
   let webhook =

@@ -164,6 +164,12 @@ pub fn id(plan: Plan) -> Int {
   plan.state.id
 }
 
+/// Whether the plan is offered: an inactive plan takes no new subscriptions
+/// and is not shown publicly.
+pub fn is_active(plan: Plan) -> Bool {
+  plan.state.active
+}
+
 pub fn slug(plan: Plan) -> String {
   plan.state.slug
 }

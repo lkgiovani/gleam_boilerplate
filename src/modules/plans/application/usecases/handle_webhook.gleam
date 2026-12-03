@@ -1,32 +1,51 @@
 import gleam/bool
+import gleam/int
+import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/time/timestamp
 import modules/plans/application/dto.{type HandleWebhookInput}
 import modules/plans/application/mappers
 import modules/plans/contract/payment_gateway.{
-  type GatewayEvent, CheckoutCompleted, PaymentFailed, PaymentSucceeded,
-  SubscriptionCanceled, SubscriptionUpdated, Unknown,
+  type GatewayEvent, type PaymentGateway, CheckoutCompleted, PaymentFailed,
+  PaymentSucceeded, SubscriptionCanceled, SubscriptionUpdated, Unknown,
 }
 import modules/plans/domain/errors
 import modules/plans/domain/payment_event
 import modules/plans/domain/payment_event_repository.{
   type PaymentEventRepository,
 }
+import modules/plans/domain/plan
+import modules/plans/domain/plan_repository.{type PlanRepository}
 import modules/plans/domain/subscription.{type Subscription}
 import modules/plans/domain/subscription_repository.{type SubscriptionRepository}
 import shared/domain/error.{type AppError}
 
-/// The repositories bound to the connection of the webhook transaction.
+/// The repositories bound to the connection of the webhook transaction. The
+/// subscriptions it loads stay locked until the transaction ends, so two
+/// events about one subscription are applied one after the other.
 pub type Stores {
-  Stores(subscriptions: SubscriptionRepository, events: PaymentEventRepository)
+  Stores(
+    subscriptions: SubscriptionRepository,
+    events: PaymentEventRepository,
+    plans: PlanRepository,
+  )
+}
+
+/// What is left to do once the transaction committed.
+pub type FollowUp {
+  /// A second paid subscription of a user who already had one: it was
+  /// canceled locally and is canceled at the gateway too.
+  CancelAtGateway(subscription_id: Int, gateway_subscription_id: String)
 }
 
 pub type Deps {
   Deps(
     events: PaymentEventRepository,
     /// Runs the work in one transaction: `Ok` commits, `Error` rolls back.
-    in_tx: fn(fn(Stores) -> Result(Nil, AppError)) -> Result(Nil, AppError),
+    in_tx: fn(fn(Stores) -> Result(List(FollowUp), AppError)) ->
+      Result(List(FollowUp), AppError),
+    gateway: PaymentGateway,
     log_info: fn(String) -> Nil,
     log_warning: fn(String) -> Nil,
   )
@@ -40,6 +59,10 @@ type Lookup =
 /// Each event is applied at most once: it is logged first, then the state
 /// change and the "processed" mark are committed in one transaction. If the
 /// change fails nothing is marked processed, so the gateway retry applies it.
+///
+/// Gateways deliver late and out of order, so an event changes nothing when
+/// it is older than the last one applied to the subscription, and a canceled
+/// subscription stays canceled.
 pub fn execute(deps: Deps, input: HandleWebhookInput) -> Result(Nil, AppError) {
   let event = input.event
   let gateway_name = input.gateway_name
@@ -64,16 +87,22 @@ pub fn execute(deps: Deps, input: HandleWebhookInput) -> Result(Nil, AppError) {
         event.gateway_event_id,
       ))
       // A duplicate delivery.
-      use <- bool.guard(logged.processed, Ok(Nil))
-      use _ <- result.try(apply(deps, stores.subscriptions, gateway_name, event))
-      stores.events.save(payment_event.mark_processed(
-        logged,
-        timestamp.system_time(),
-      ))
+      use <- bool.guard(logged.processed, Ok([]))
+      use follow_ups <- result.try(apply(deps, stores, gateway_name, event))
+      use _ <- result.map(
+        stores.events.save(payment_event.mark_processed(
+          logged,
+          timestamp.system_time(),
+        )),
+      )
+      follow_ups
     })
 
   case applied {
-    Ok(Nil) -> Ok(Nil)
+    Ok(follow_ups) -> {
+      list.each(follow_ups, run_follow_up(deps, _))
+      Ok(Nil)
+    }
     Error(err) -> {
       record_failure(deps, gateway_name, event.gateway_event_id, err)
       Error(err)
@@ -84,20 +113,35 @@ pub fn execute(deps: Deps, input: HandleWebhookInput) -> Result(Nil, AppError) {
 /// Routes the canonical event to the subscription behavior it describes.
 fn apply(
   deps: Deps,
-  subscriptions: SubscriptionRepository,
+  stores: Stores,
   gateway_name: String,
   event: GatewayEvent,
-) -> Result(Nil, AppError) {
+) -> Result(List(FollowUp), AppError) {
+  let subscriptions = stores.subscriptions
   let by_gateway_subscription = fn(ref) {
     use id <- option.map(present(ref))
     fn() { subscriptions.get_by_gateway_subscription_id(gateway_name, id) }
   }
   let on = fn(lookup, change) {
-    on_subscription(deps, subscriptions, lookup, change)
+    on_subscription(deps, subscriptions, lookup, event, change)
   }
 
   case event.kind {
-    CheckoutCompleted(checkout_session_ref:, customer_ref:, subscription_ref:) ->
+    CheckoutCompleted(paid: False, ..) -> {
+      // A delayed payment method: the checkout is done, the money is not.
+      // The gateway reports the settlement with another event.
+      deps.log_info(
+        "checkout completed without a settled payment event_id="
+        <> event.gateway_event_id,
+      )
+      Ok([])
+    }
+    CheckoutCompleted(
+      checkout_session_ref:,
+      customer_ref:,
+      subscription_ref:,
+      paid: True,
+    ) ->
       on(
         by_checkout(
           subscriptions,
@@ -105,7 +149,7 @@ fn apply(
           checkout_session_ref,
           customer_ref,
         ),
-        subscription.activate(_, subscription_ref),
+        fn(found) { Ok(subscription.activate(found, subscription_ref)) },
       )
     PaymentSucceeded(
       subscription_ref:,
@@ -113,30 +157,41 @@ fn apply(
       current_period_end:,
       ..,
     ) ->
-      on(
-        by_gateway_subscription(subscription_ref),
-        subscription.confirm_payment(
-          _,
+      on(by_gateway_subscription(subscription_ref), fn(found) {
+        Ok(subscription.confirm_payment(
+          found,
           current_period_start,
           current_period_end,
-        ),
-      )
+        ))
+      })
     PaymentFailed(subscription_ref:, ..) ->
-      on(by_gateway_subscription(subscription_ref), subscription.mark_past_due)
-    SubscriptionUpdated(subscription_ref:, status:, cancel_at_period_end:) ->
-      on(
-        by_gateway_subscription(subscription_ref),
+      on(by_gateway_subscription(subscription_ref), fn(found) {
+        Ok(subscription.mark_past_due(found))
+      })
+    SubscriptionUpdated(
+      subscription_ref:,
+      status:,
+      cancel_at_period_end:,
+      price_ref:,
+    ) ->
+      on(by_gateway_subscription(subscription_ref), fn(found) {
+        use found <- result.map(sync_plan(
+          deps,
+          stores.plans,
+          gateway_name,
+          found,
+          price_ref,
+        ))
         subscription.sync_from_gateway(
-          _,
+          found,
           option.map(status, mappers.to_subscription_status),
           cancel_at_period_end,
-        ),
-      )
+        )
+      })
     SubscriptionCanceled(subscription_ref:) ->
-      on(by_gateway_subscription(subscription_ref), subscription.cancel(
-        _,
-        timestamp.system_time(),
-      ))
+      on(by_gateway_subscription(subscription_ref), fn(found) {
+        Ok(subscription.cancel(found, timestamp.system_time()))
+      })
     Unknown -> {
       // Events with no local meaning are acknowledged so the gateway stops
       // retrying.
@@ -146,8 +201,40 @@ fn apply(
         <> " event_id="
         <> event.gateway_event_id,
       )
-      Ok(Nil)
+      Ok([])
     }
+  }
+}
+
+/// A plan changed at the gateway (in its billing portal) moves the local
+/// subscription to the plan of the new price, so the features follow what
+/// the customer pays for.
+fn sync_plan(
+  deps: Deps,
+  plans: PlanRepository,
+  gateway_name: String,
+  found: Subscription,
+  price_ref: Option(String),
+) -> Result(Subscription, AppError) {
+  case present(price_ref) {
+    None -> Ok(found)
+    Some(price_id) ->
+      case plans.get_by_gateway_price_id(gateway_name, price_id) {
+        Ok(target) -> Ok(subscription.change_plan(found, plan.id(target)))
+        Error(err) ->
+          case error.is_not_found(err) {
+            False -> Error(err)
+            True -> {
+              deps.log_warning(
+                "gateway price matches no plan subscription_id="
+                <> int.to_string(subscription.id(found))
+                <> " price_id="
+                <> price_id,
+              )
+              Ok(found)
+            }
+          }
+      }
   }
 }
 
@@ -192,13 +279,14 @@ fn on_subscription(
   deps: Deps,
   subscriptions: SubscriptionRepository,
   lookup: Lookup,
-  change: fn(Subscription) -> Subscription,
-) -> Result(Nil, AppError) {
+  event: GatewayEvent,
+  change: fn(Subscription) -> Result(Subscription, AppError),
+) -> Result(List(FollowUp), AppError) {
   case lookup {
-    None -> Ok(Nil)
+    None -> Ok([])
     Some(find) ->
       case find() {
-        Ok(found) -> subscriptions.save(change(found)) |> result.replace(Nil)
+        Ok(found) -> update(deps, subscriptions, found, event, change)
         Error(err) ->
           case error.is_not_found(err) {
             False -> Error(err)
@@ -206,9 +294,113 @@ fn on_subscription(
               deps.log_warning(
                 "gateway event for a subscription unknown locally",
               )
-              Ok(Nil)
+              Ok([])
             }
           }
+      }
+  }
+}
+
+fn update(
+  deps: Deps,
+  subscriptions: SubscriptionRepository,
+  found: Subscription,
+  event: GatewayEvent,
+  change: fn(Subscription) -> Result(Subscription, AppError),
+) -> Result(List(FollowUp), AppError) {
+  let ignore = fn(why) {
+    deps.log_info(
+      "gateway event ignored ("
+      <> why
+      <> ") subscription_id="
+      <> int.to_string(subscription.id(found))
+      <> " event_id="
+      <> event.gateway_event_id,
+    )
+    Ok([])
+  }
+  use <- bool.lazy_guard(subscription.is_terminal(found), fn() {
+    ignore("subscription canceled")
+  })
+  use <- bool.lazy_guard(subscription.is_stale(found, event.occurred_at), fn() {
+    case event.kind {
+      // A late invoice still tells which period was paid.
+      PaymentSucceeded(current_period_start:, current_period_end:, ..) ->
+        subscription.extend_period(
+          found,
+          current_period_start,
+          current_period_end,
+        )
+        |> subscriptions.save
+        |> result.replace([])
+      _ -> ignore("older than the last event applied")
+    }
+  })
+  use changed <- result.try(change(found))
+  let changed = subscription.record_event(changed, event.occurred_at)
+  let newly_entitled =
+    subscription.grants_access(subscription.status(changed))
+    && !subscription.grants_access(subscription.status(found))
+  case newly_entitled {
+    False -> subscriptions.save(changed) |> result.replace([])
+    True -> entitle(deps, subscriptions, changed)
+  }
+}
+
+/// A user holds one entitled subscription at a time. When another one is
+/// already entitled (two checkouts paid), the newer one is canceled here and at
+/// the gateway, and logged so its payment can be refunded.
+fn entitle(
+  deps: Deps,
+  subscriptions: SubscriptionRepository,
+  changed: Subscription,
+) -> Result(List(FollowUp), AppError) {
+  case subscriptions.get_active_by_user_id(subscription.user_id(changed)) {
+    Error(err) ->
+      case error.is_not_found(err) {
+        False -> Error(err)
+        True -> subscriptions.save(changed) |> result.replace([])
+      }
+    Ok(other) -> {
+      case subscription.id(other) == subscription.id(changed) {
+        True -> subscriptions.save(changed) |> result.replace([])
+        False -> {
+          deps.log_warning(
+            "duplicate paid subscription canceled, refund it manually subscription_id="
+            <> int.to_string(subscription.id(changed))
+            <> " kept_subscription_id="
+            <> int.to_string(subscription.id(other)),
+          )
+          let canceled = subscription.cancel(changed, timestamp.system_time())
+          use _ <- result.map(subscriptions.save(canceled))
+          case subscription.gateway_subscription_id(canceled) {
+            None -> []
+            Some(gateway_subscription_id) -> [
+              CancelAtGateway(
+                subscription_id: subscription.id(canceled),
+                gateway_subscription_id:,
+              ),
+            ]
+          }
+        }
+      }
+    }
+  }
+}
+
+fn run_follow_up(deps: Deps, follow_up: FollowUp) -> Nil {
+  case follow_up {
+    CancelAtGateway(subscription_id:, gateway_subscription_id:) ->
+      case deps.gateway.cancel_subscription(gateway_subscription_id) {
+        Ok(Nil) -> Nil
+        Error(reason) ->
+          deps.log_warning(
+            "failed to cancel duplicate gateway subscription subscription_id="
+            <> int.to_string(subscription_id)
+            <> " error=\""
+            <> reason
+            <> "\"",
+          )
       }
   }
 }

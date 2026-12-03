@@ -8,6 +8,7 @@ import gleam/erlang/process
 import gleam/list
 import gleam/option.{None, Some}
 import gleam/time/timestamp
+import modules/payments/infra/mock/mock_payment_gateway
 import modules/plans/application/dto.{HandleWebhookInput}
 import modules/plans/application/usecases/handle_webhook.{Stores}
 import modules/plans/contract/payment_gateway.{
@@ -255,17 +256,24 @@ pub fn a_failed_webhook_rolls_back_and_the_retry_applies_it_test() {
         Stores(
           subscriptions: pg_subscription_repository.new(conn),
           events: pg_payment_event_repository.new(conn),
+          plans: pg_plan_repository.new(conn),
         )
       }),
       log_info: fn(_) { Nil },
       log_warning: fn(_) { Nil },
+      gateway: mock_payment_gateway.billing(mock_payment_gateway.start("stripe")),
     )
   let deliver = fn(deps, id, kind) {
     handle_webhook.execute(
       deps,
       HandleWebhookInput(
         gateway_name: "stripe",
-        event: GatewayEvent(gateway_event_id: id, kind:, raw_payload: "{}"),
+        event: GatewayEvent(
+          gateway_event_id: id,
+          kind:,
+          raw_payload: "{}",
+          occurred_at: None,
+        ),
       ),
     )
   }
@@ -278,6 +286,7 @@ pub fn a_failed_webhook_rolls_back_and_the_retry_applies_it_test() {
         checkout_session_ref: Some("cs_1"),
         customer_ref: Some("cus_1"),
         subscription_ref: Some("sub_1"),
+        paid: True,
       ),
     )
   let assert Ok(active) = subscriptions.get_active_by_user_id(user_id)
@@ -292,8 +301,10 @@ pub fn a_failed_webhook_rolls_back_and_the_retry_applies_it_test() {
         Stores(
           subscriptions: pg_subscription_repository.new(conn),
           events: payment_event_repository_failing_save(real),
+          plans: pg_plan_repository.new(conn),
         )
       }),
+      gateway: mock_payment_gateway.billing(mock_payment_gateway.start("stripe")),
     )
   let failed_kind =
     PaymentFailed(subscription_ref: Some("sub_1"), failure_reason: None)

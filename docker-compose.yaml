@@ -1,32 +1,45 @@
+# Local development stack. Every published port listens on 127.0.0.1 only:
+# nothing here is reachable from the network. Passwords come from .env
+# (see .env.example); compose refuses to start without them.
 services:
   api:
     build: .
     ports:
-      - "${PORT:-3334}:3333"
+      - "127.0.0.1:${PORT:-3334}:3333"
     environment:
       - SERVICE_NAME=${SERVICE_NAME:-gleam-boilerplate}
       - LOG_LEVEL=${LOG_LEVEL:-info}
       - APP_ENV=${APP_ENV:-dev}
       - VERSION=${VERSION:-0.1.0}
       - PORT=3333
-      - DATABASE_URL=postgres://postgres:postgres@postgres:5432/boilerplate
+      # The password must be URL-safe (letters, digits, - _ . ~).
+      - DATABASE_URL=postgres://postgres:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/boilerplate
       - DATABASE_MAX_CONNECTIONS=${DATABASE_MAX_CONNECTIONS:-10}
+      # The compose network is private; production uses verify-full.
+      - DATABASE_SSL_MODE=${DATABASE_SSL_MODE:-disable}
       - APP_BASE_URL=${APP_BASE_URL:-http://localhost:3334}
-      - JWT_ACCESS_SECRET=${JWT_ACCESS_SECRET}
-      - JWT_REFRESH_SECRET=${JWT_REFRESH_SECRET}
+      - CORS_ALLOWED_ORIGINS=${CORS_ALLOWED_ORIGINS:-}
+      - ALLOWED_RETURN_ORIGINS=${ALLOWED_RETURN_ORIGINS:-}
+      - TRUSTED_PROXIES=${TRUSTED_PROXIES:-}
+      - DOCS_ENABLED=${DOCS_ENABLED:-}
+      - REQUIRE_EMAIL_VERIFICATION=${REQUIRE_EMAIL_VERIFICATION:-true}
+      - JWT_ACCESS_SECRET=${JWT_ACCESS_SECRET:?set JWT_ACCESS_SECRET in .env}
+      - JWT_REFRESH_SECRET=${JWT_REFRESH_SECRET:?set JWT_REFRESH_SECRET in .env}
       - JWT_ACCESS_EXPIRY_MIN=${JWT_ACCESS_EXPIRY_MIN:-15}
       - JWT_REFRESH_EXPIRY_DAYS=${JWT_REFRESH_EXPIRY_DAYS:-7}
       - JWT_ISSUER=${JWT_ISSUER:-saas-boilerplate}
       - REDIS_HOST=redis
       - REDIS_PORT=6379
-      - REDIS_PASSWORD=${REDIS_PASSWORD}
+      - REDIS_PASSWORD=${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}
       - SMTP_HOST=mailhog
       - SMTP_PORT=1025
+      # MailHog speaks no TLS. A real relay keeps the default (required).
+      - SMTP_REQUIRE_TLS=${SMTP_REQUIRE_TLS:-false}
       - EMAIL_FROM=${EMAIL_FROM:-noreply@example.com}
       - EMAIL_FROM_NAME=${EMAIL_FROM_NAME:-SaaS Boilerplate}
-      - PAYMENT_GATEWAY=${PAYMENT_GATEWAY:-stripe}
-      - STRIPE_SECRET_KEY=${STRIPE_SECRET_KEY}
-      - STRIPE_WEBHOOK_SECRET=${STRIPE_WEBHOOK_SECRET}
+      - PAYMENT_GATEWAY=${PAYMENT_GATEWAY:-mock}
+      - STRIPE_SECRET_KEY=${STRIPE_SECRET_KEY:-}
+      - STRIPE_WEBHOOK_SECRET=${STRIPE_WEBHOOK_SECRET:-}
       - OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318
     depends_on:
       postgres:
@@ -41,12 +54,12 @@ services:
         condition: service_started
 
   postgres:
-    image: postgres:17-alpine
+    image: postgres:17.12-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
     ports:
-      - "5433:5432"
+      - "127.0.0.1:5433:5432"
     environment:
       - POSTGRES_USER=postgres
-      - POSTGRES_PASSWORD=postgres
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
       - POSTGRES_DB=boilerplate
     volumes:
       - postgres-data:/var/lib/postgresql/data
@@ -57,9 +70,14 @@ services:
       retries: 10
 
   redis:
-    image: redis:8-alpine
+    image: redis:8.12.0-alpine@sha256:5af80107c1eeecb484a2269b80a26d12bfa6521787da4663bd9f19f60a163483
+    command: ["sh", "-c", "exec redis-server --requirepass \"$$REDIS_PASSWORD\""]
+    environment:
+      - REDIS_PASSWORD=${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}
+      # redis-cli (healthcheck) reads the password from here.
+      - REDISCLI_AUTH=${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}
     ports:
-      - "6380:6379"
+      - "127.0.0.1:6380:6379"
     volumes:
       - redis-data:/data
     healthcheck:
@@ -69,18 +87,18 @@ services:
       retries: 10
 
   mailhog:
-    image: mailhog/mailhog:v1.0.1
+    image: mailhog/mailhog:v1.0.1@sha256:8d76a3d4ffa32a3661311944007a415332c4bb855657f4f6c57996405c009bea
     ports:
-      - "1026:1025"
-      - "8026:8025"
+      - "127.0.0.1:1026:1025"
+      - "127.0.0.1:8026:8025"
 
   flyway:
-    image: flyway/flyway:11
+    image: flyway/flyway:11.20.3@sha256:01605f443e1a891b3762f66e66d92403c33b6e0c29099ad550af94b6c1cbc3c1
     command: migrate
     environment:
       - FLYWAY_URL=jdbc:postgresql://postgres:5432/boilerplate
       - FLYWAY_USER=postgres
-      - FLYWAY_PASSWORD=postgres
+      - FLYWAY_PASSWORD=${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
       - FLYWAY_CONNECT_RETRIES=10
     volumes:
       - ./migrations:/flyway/sql:ro
@@ -93,34 +111,34 @@ services:
   # as the TypeScript service (monitoring/); host ports shifted so both stacks
   # can run at once.
   otel-collector:
-    image: otel/opentelemetry-collector-contrib:0.146.0
+    image: otel/opentelemetry-collector-contrib:0.146.0@sha256:9742116fb9441d82900be0f35be168e14714fa64ff1f0f7aa182cfcf676832b1
     command: ["--config", "/etc/otelcol/config.yaml"]
     volumes:
       - ./monitoring/otel-collector-config.yaml:/etc/otelcol/config.yaml:ro
     ports:
-      - "4327:4317"
-      - "4328:4318"
+      - "127.0.0.1:4327:4317"
+      - "127.0.0.1:4328:4318"
     depends_on:
       - tempo
       - loki
       - prometheus
 
   tempo:
-    image: grafana/tempo:2.10.1
+    image: grafana/tempo:2.10.1@sha256:9371af1b75b4e057eb77f22dc4dd4d9176cd6985e29f181527be6723b7f29c41
     command: ["-config.file=/etc/tempo/config.yaml"]
     volumes:
       - ./monitoring/tempo-config.yaml:/etc/tempo/config.yaml:ro
       - tempo-data:/var/tempo
 
   loki:
-    image: grafana/loki:3.6.6
+    image: grafana/loki:3.6.6@sha256:434c7effbd66dbf69c2665fe4b2125549ecf7b45039ac28595d4034031cf47ce
     command: ["-config.file=/etc/loki/config.yaml"]
     volumes:
       - ./monitoring/loki-config.yaml:/etc/loki/config.yaml:ro
       - loki-data:/loki
 
   prometheus:
-    image: prom/prometheus:v3.9.1
+    image: prom/prometheus:v3.9.1@sha256:1f0f50f06acaceb0f5670d2c8a658a599affe7b0d8e78b898c1035653849a702
     command:
       - "--config.file=/etc/prometheus/prometheus.yml"
       - "--storage.tsdb.path=/prometheus"
@@ -132,13 +150,15 @@ services:
       - prometheus-data:/prometheus
 
   grafana:
-    image: grafana/grafana:12.3.3
+    image: grafana/grafana:12.3.3@sha256:9e1e77ade304069aee3196e9a4f210830e96e80ce9a2640891eccc324b152faf
     ports:
-      - "3002:3000"
+      - "127.0.0.1:3002:3000"
     environment:
-      - GF_AUTH_ANONYMOUS_ENABLED=true
-      - GF_AUTH_ANONYMOUS_ORG_ROLE=Admin
-      - GF_AUTH_DISABLE_LOGIN_FORM=true
+      # Sign in as admin with GRAFANA_ADMIN_PASSWORD; no anonymous access.
+      - GF_AUTH_ANONYMOUS_ENABLED=false
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD:?set GRAFANA_ADMIN_PASSWORD in .env}
+      - GF_USERS_ALLOW_SIGN_UP=false
     volumes:
       - ./monitoring/grafana-datasources.yaml:/etc/grafana/provisioning/datasources/datasources.yaml:ro
       - grafana-data:/var/lib/grafana

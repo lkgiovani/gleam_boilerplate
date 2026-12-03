@@ -1,8 +1,9 @@
-import gleam/dynamic/decode
 import gleam/http
 import gleam/int
 import gleam/json
 import gleam/list
+import modules/users/domain/user
+import support/auth_fakes
 import support/test_app.{type TestApp, as_user, at, field, seed_user, send}
 import wisp.{type Response}
 import wisp/simulate
@@ -41,18 +42,22 @@ fn unblock(app: TestApp, admin, user_id: Int) -> Response {
 
 pub fn three_replays_block_the_account_until_an_admin_unblocks_it_test() {
   let app = test_app.new()
-  let registered =
+  let assert 201 =
     post("/auth/register", [
       #("name", "Ana"),
       #("email", "ana@example.com"),
       #("password", password),
     ])
     |> send(app, _)
-  let assert Ok(ana_id) =
-    json.parse(
-      simulate.read_body(registered),
-      decode.at(["user", "id"], decode.int),
-    )
+    |> fn(r: Response) { r.status }
+  let token =
+    auth_fakes.last_token(app.outbox, "confirmation", "ana@example.com")
+  let assert 200 =
+    post("/auth/confirm-email", [#("token", token)])
+    |> send(app, _)
+    |> fn(r: Response) { r.status }
+  let assert Ok(ana) = app.users.get_by_email("ana@example.com")
+  let ana_id = user.id(ana)
   let admin = seed_user(app, "Admin", "admin@example.com", True)
   let bia = seed_user(app, "Bia", "bia@example.com", False)
 

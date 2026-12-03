@@ -85,6 +85,12 @@ pub fn plan_repository(tables: PlansTables) -> PlanRepository {
     },
     get_by_id: fn(id) { find(fn(row) { row.id == id }) },
     get_by_slug: fn(slug) { find(fn(row) { row.slug == slug }) },
+    get_by_gateway_price_id: fn(gateway_name, price_id) {
+      find(fn(row) {
+        row.gateway_name == gateway_name
+        && row.gateway_price_id == Some(price_id)
+      })
+    },
     list_active: fn() {
       table.values(rows)
       |> list.filter(fn(row) { plan.snapshot(row).active })
@@ -177,6 +183,26 @@ pub fn subscription_repository(tables: PlansTables) -> SubscriptionRepository {
         },
         not_found,
       )
+    },
+    expire_incomplete_before: fn(before) {
+      let stale =
+        table.values(rows)
+        |> list.filter(fn(row) {
+          let s = subscription.snapshot(row)
+          s.status == subscription.Incomplete
+          && timestamp.compare(s.created_at, before) == order.Lt
+        })
+      list.each(stale, fn(row) {
+        let s = subscription.snapshot(row)
+        table.put(
+          rows,
+          int.to_string(s.id),
+          subscription.restore(
+            SubscriptionSnapshot(..s, status: subscription.Expired),
+          ),
+        )
+      })
+      Ok(list.length(stale))
     },
   )
 }

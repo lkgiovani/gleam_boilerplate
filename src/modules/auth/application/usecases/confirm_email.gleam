@@ -5,6 +5,7 @@ import modules/auth/application/dto.{type ConfirmEmailInput}
 import modules/auth/application/unit_of_work.{type UnitOfWork}
 import modules/auth/domain/email_verification_token
 import modules/auth/domain/errors
+import modules/auth/domain/tokens
 import shared/domain/error.{type AppError}
 
 pub fn execute(
@@ -16,7 +17,7 @@ pub fn execute(
 
   use stores <- in_tx
   use locked <- result.try(
-    stores.verifications.lock_email_token(input.token)
+    stores.verifications.lock_email_token(tokens.hash_token(input.token))
     |> result.map_error(not_found_as_invalid),
   )
   use consumed <- result.try(email_verification_token.consume(locked, now))

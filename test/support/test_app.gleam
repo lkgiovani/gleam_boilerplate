@@ -10,6 +10,7 @@ import modules/auth/application/unit_of_work.{Stores}
 import modules/auth/container as auth_module
 import modules/auth/domain/refresh_token.{type RefreshToken}
 import modules/auth/domain/tokens.{TokenIdentity}
+import modules/auth/infra/http/auth_controller.{AuthLimits}
 import modules/auth/infra/http/cookies.{SessionCookieConfig}
 import modules/auth/infra/providers/jwt_token_provider.{
   type JwtConfig, JwtConfig,
@@ -26,6 +27,8 @@ import modules/users/domain/user.{type User, UserSnapshot}
 import modules/users/domain/user_repository.{type UserRepository}
 import modules/users/infra/providers/pbkdf2_password_hasher
 import shared/domain/error.{type AppError}
+import shared/infra/http/origin
+import shared/infra/http/rate_limiter.{type Limit, Limit}
 import support/auth_fakes.{type SentEmail, VerificationTables}
 import support/in_memory_plans.{type PlansTables}
 import support/in_memory_security_repository.{type SecurityTables}
@@ -57,11 +60,47 @@ pub type TestApp {
   )
 }
 
+/// What a test may change in the app it builds.
+pub type Options {
+  Options(
+    dependencies_up: Bool,
+    require_email_verification: Bool,
+    auth_ip_limit: Limit,
+    auth_account_limit: Limit,
+    global_limit_max: Int,
+    cors_allowed_origins: List(String),
+    allowed_return_origins: List(String),
+    docs_enabled: Bool,
+    production: Bool,
+  )
+}
+
+/// The defaults of a real deployment, with limits high enough for the tests
+/// that do not exercise them.
+pub fn options() -> Options {
+  Options(
+    dependencies_up: True,
+    require_email_verification: True,
+    auth_ip_limit: Limit(max: 1000, window_ms: 60_000),
+    auth_account_limit: Limit(max: 1000, window_ms: 60_000),
+    global_limit_max: 1000,
+    cors_allowed_origins: ["https://app.example.com"],
+    allowed_return_origins: ["http://x", "https://app"],
+    docs_enabled: True,
+    production: False,
+  )
+}
+
 pub fn new() -> TestApp {
-  new_with_dependencies(up: True)
+  new_with(options())
 }
 
 pub fn new_with_dependencies(up up: Bool) -> TestApp {
+  new_with(Options(..options(), dependencies_up: up))
+}
+
+pub fn new_with(options: Options) -> TestApp {
+  let up = options.dependencies_up
   let user_rows = table.new()
   let users_repo = in_memory_user_repository.new(user_rows)
   let users = users_module.build(users_repo, pbkdf2_password_hasher.new(1000))
@@ -109,6 +148,13 @@ pub fn new_with_dependencies(up up: Bool) -> TestApp {
           access_max_age_seconds: 900,
           refresh_max_age_seconds: 604_800,
         ),
+        require_email_verification: options.require_email_verification,
+        limits: AuthLimits(
+          limiter: rate_limiter.new(),
+          per_ip: options.auth_ip_limit,
+          per_account: options.auth_account_limit,
+        ),
+        uniform_response_ms: 0,
         log_warning: fn(_) { Nil },
       ),
       auth_module.Transactions(
@@ -116,6 +162,7 @@ pub fn new_with_dependencies(up up: Bool) -> TestApp {
         refresh_token: in_memory(stores, checkpoints),
         confirm_email: in_memory(stores, checkpoints),
         reset_password: in_memory(stores, checkpoints),
+        change_password: in_memory(stores, checkpoints),
       ),
     )
 
@@ -131,6 +178,7 @@ pub fn new_with_dependencies(up up: Bool) -> TestApp {
         accounts: users.accounts,
         gateway: mock_payment_gateway.billing(gateway),
         parser: mock_payment_gateway.webhooks(gateway),
+        is_allowed_return_url: origin.allows(options.allowed_return_origins, _),
         log_info: fn(_) { Nil },
         log_warning: fn(_) { Nil },
       ),
@@ -138,6 +186,7 @@ pub fn new_with_dependencies(up up: Bool) -> TestApp {
         handle_webhook.Stores(
           subscriptions: in_memory_plans.subscription_repository(plans_tables),
           events: in_memory_plans.payment_event_repository(plans_tables),
+          plans: in_memory_plans.plan_repository(plans_tables),
         ),
         fn() { in_memory_plans.checkpoints(plans_tables) },
       ),
@@ -162,7 +211,13 @@ pub fn new_with_dependencies(up up: Bool) -> TestApp {
       webhooks: plans.webhooks,
       authenticator: auth.authenticator,
       feature_gate: plans.feature_gate,
-      rate_limiter: rate_limit.new(max: 100, window_ms: 60_000),
+      rate_limiter: rate_limit.new(
+        max: options.global_limit_max,
+        window_ms: 60_000,
+      ),
+      cors_allowed_origins: options.cors_allowed_origins,
+      docs_enabled: options.docs_enabled,
+      production: options.production,
       routes: docs.routes(),
       service_name: "test-service",
       version: "0.1.0",
@@ -210,6 +265,7 @@ pub fn token_for(u: User) -> String {
     email: s.email,
     admin: s.admin,
     email_verified: s.email_verified,
+    token_version: s.token_version,
   )).access_token
 }
 

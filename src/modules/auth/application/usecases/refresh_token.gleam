@@ -26,6 +26,8 @@ pub type Deps {
     blocks: BlockChecker,
     reporter: ActivityReporter,
     tokens: TokenProvider,
+    /// Whether an account must confirm its email before it can hold a session.
+    require_email_verification: Bool,
     log_warning: fn(String) -> Nil,
   )
 }
@@ -33,6 +35,9 @@ pub type Deps {
 pub type Exchange {
   Rotated(TokensOutput)
   Replayed(user_id: Int, family_id: String)
+  /// The account may no longer hold a session: its refresh tokens were
+  /// revoked and the caller gets `reason`.
+  Denied(reason: AppError)
 }
 
 pub fn execute(
@@ -59,6 +64,7 @@ pub fn execute(
       report_replay(deps, user_id, family_id, input.client)
       Error(errors.token_reuse_detected())
     }
+    Denied(reason:) -> Error(reason)
   }
 }
 
@@ -86,6 +92,18 @@ fn exchange(
       }
     Ok(consumed) -> {
       use account <- result.try(account(stores.accounts, claims.user_id))
+      use <- bool.lazy_guard(!account.active, fn() {
+        // A disabled account loses its sessions for good.
+        use _ <- result.map(stores.refresh_tokens.revoke_all_for_user(
+          account.id,
+          now,
+        ))
+        Denied(errors.account_disabled())
+      })
+      use <- bool.guard(
+        deps.require_email_verification && !account.email_verified,
+        Error(errors.email_not_verified()),
+      )
       use _ <- result.try(ensure_not_blocked(deps.blocks, account.id))
       use _ <- result.try(
         stores.refresh_tokens.save(consumed)

@@ -1,6 +1,9 @@
 import gleam/int
 import gleam/list
+import gleam/option
+import gleam/order
 import gleam/result
+import gleam/time/timestamp.{type Timestamp}
 import modules/auth/domain/email_verification_token.{
   type EmailVerificationToken, EmailVerificationSnapshot,
 }
@@ -54,7 +57,22 @@ pub fn refresh_token_repository(
     revoke_all_for_user: fn(user_id, at) {
       revoke_where(fn(token) { refresh_token.user_id(token) == user_id }, at)
     },
+    purge_expired: fn(before) {
+      let expired =
+        table.values(rows)
+        |> list.filter(fn(token) {
+          is_before(refresh_token.snapshot(token).expires_at, before)
+        })
+      list.each(expired, fn(token) {
+        table.delete(rows, refresh_token.snapshot(token).id)
+      })
+      Ok(list.length(expired))
+    },
   )
+}
+
+fn is_before(at: Timestamp, limit: Timestamp) -> Bool {
+  timestamp.compare(at, limit) == order.Lt
 }
 
 pub type VerificationTables {
@@ -70,13 +88,17 @@ pub fn verification_token_repository(
   let save_email = fn(token) {
     table.put(
       tables.email,
-      email_verification_token.snapshot(token).token,
+      email_verification_token.snapshot(token).token_hash,
       token,
     )
     Ok(Nil)
   }
   let save_reset = fn(token) {
-    table.put(tables.reset, password_reset_token.snapshot(token).token, token)
+    table.put(
+      tables.reset,
+      password_reset_token.snapshot(token).token_hash,
+      token,
+    )
     Ok(Nil)
   }
 
@@ -91,11 +113,28 @@ pub fn verification_token_repository(
       )
       |> save_email
     },
-    lock_email_token: fn(raw) {
-      table.get(tables.email, raw)
+    lock_email_token: fn(hash) {
+      table.get(tables.email, hash)
       |> result.replace_error(errors.email_verification_token_not_found())
     },
     save_email_token: save_email,
+    invalidate_email_tokens: fn(user_id, _at) {
+      table.values(tables.email)
+      |> list.filter(fn(token) {
+        email_verification_token.user_id(token) == user_id
+      })
+      |> list.each(fn(token) {
+        let _ =
+          save_email(email_verification_token.restore(
+            EmailVerificationSnapshot(
+              ..email_verification_token.snapshot(token),
+              used: True,
+            ),
+          ))
+        Nil
+      })
+      Ok(Nil)
+    },
     add_password_reset_token: fn(token) {
       let id = table.next_id(tables.reset)
       password_reset_token.restore(
@@ -103,11 +142,55 @@ pub fn verification_token_repository(
       )
       |> save_reset
     },
-    lock_password_reset_token: fn(raw) {
-      table.get(tables.reset, raw)
+    lock_password_reset_token: fn(hash) {
+      table.get(tables.reset, hash)
       |> result.replace_error(errors.password_reset_token_not_found())
     },
     save_password_reset_token: save_reset,
+    invalidate_password_reset_tokens: fn(user_id, at) {
+      table.values(tables.reset)
+      |> list.filter(fn(token) {
+        password_reset_token.user_id(token) == user_id
+        && !password_reset_token.snapshot(token).used
+      })
+      |> list.each(fn(token) {
+        let _ =
+          save_reset(password_reset_token.restore(
+            PasswordResetSnapshot(
+              ..password_reset_token.snapshot(token),
+              used: True,
+              used_at: option.Some(at),
+            ),
+          ))
+        Nil
+      })
+      Ok(Nil)
+    },
+    purge_expired: fn(before) {
+      let emails =
+        table.values(tables.email)
+        |> list.filter(fn(token) {
+          is_before(email_verification_token.snapshot(token).expires_at, before)
+        })
+      let resets =
+        table.values(tables.reset)
+        |> list.filter(fn(token) {
+          is_before(password_reset_token.snapshot(token).expires_at, before)
+        })
+      list.each(emails, fn(token) {
+        table.delete(
+          tables.email,
+          email_verification_token.snapshot(token).token_hash,
+        )
+      })
+      list.each(resets, fn(token) {
+        table.delete(
+          tables.reset,
+          password_reset_token.snapshot(token).token_hash,
+        )
+      })
+      Ok(list.length(emails) + list.length(resets))
+    },
   )
 }
 

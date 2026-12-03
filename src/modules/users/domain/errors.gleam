@@ -3,6 +3,11 @@ import shared/domain/error.{type AppError}
 
 pub const min_password_length = 8
 
+/// Bounds the work of hashing a password an anonymous client sends.
+pub const max_password_length = 256
+
+pub const max_name_length = 100
+
 pub fn missing_name_or_email() -> AppError {
   error.invalid_argument("Name and email are required")
 }
@@ -35,8 +40,33 @@ pub fn new_password_too_short() -> AppError {
   )
 }
 
-pub fn email_taken(email: String) -> AppError {
-  error.conflict("email " <> email <> " already in use")
+pub fn password_too_long() -> AppError {
+  error.invalid_argument(
+    "Password must be at most "
+    <> int.to_string(max_password_length)
+    <> " characters",
+  )
+}
+
+pub fn invalid_email() -> AppError {
+  error.invalid_argument("Email is invalid")
+}
+
+pub fn invalid_name() -> AppError {
+  error.invalid_argument(
+    "Name must have at most "
+    <> int.to_string(max_name_length)
+    <> " characters and no control characters",
+  )
+}
+
+pub fn invalid_img_url() -> AppError {
+  error.invalid_argument("img_url must be an https URL")
+}
+
+/// The address is left out: error messages end up in logs and traces.
+pub fn email_taken() -> AppError {
+  error.conflict("email already in use")
 }
 
 pub fn user_not_found() -> AppError {

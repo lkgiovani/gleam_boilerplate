@@ -13,6 +13,13 @@ pub type SessionOutput {
   SessionOutput(account: Account, tokens: TokensOutput)
 }
 
+/// What a registration ends in: a session, or (when the email must be
+/// confirmed first) nothing but the confirmation email.
+pub type RegisterOutput {
+  SessionOpened(SessionOutput)
+  VerificationPending
+}
+
 pub type RegisterInput {
   RegisterInput(
     name: String,
@@ -40,6 +47,10 @@ pub type ConfirmEmailInput {
 
 pub type ForgotPasswordInput {
   ForgotPasswordInput(email: String)
+}
+
+pub type ResendVerificationInput {
+  ResendVerificationInput(email: String)
 }
 
 pub type ResetPasswordInput {

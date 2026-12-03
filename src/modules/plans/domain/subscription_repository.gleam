@@ -1,3 +1,4 @@
+import gleam/time/timestamp.{type Timestamp}
 import modules/plans/domain/subscription.{type Subscription}
 import shared/domain/error.{type AppError}
 
@@ -20,5 +21,8 @@ pub type SubscriptionRepository {
     /// checkout in progress: (gateway name, gateway customer id).
     get_open_by_gateway_customer_id: fn(String, String) ->
       Result(Subscription, AppError),
+    /// Marks expired the checkouts still incomplete that started before the
+    /// instant. Returns how many.
+    expire_incomplete_before: fn(Timestamp) -> Result(Int, AppError),
   )
 }

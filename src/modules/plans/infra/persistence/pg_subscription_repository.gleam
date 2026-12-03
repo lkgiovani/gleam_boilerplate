@@ -18,10 +18,24 @@ const entity = "Subscription"
 const columns =
   "id, user_id, plan_id, status, gateway_subscription_id, gateway_customer_id,
   gateway_checkout_session_id, gateway_name, current_period_start, current_period_end,
-  cancel_at_period_end, canceled_at, trial_end, created_at, updated_at"
+  cancel_at_period_end, canceled_at, trial_end, last_event_at, created_at, updated_at"
 
 pub fn new(db: pog.Connection) -> SubscriptionRepository {
+  repository(db, "")
+}
+
+/// The same repository, but every subscription it loads stays locked until
+/// the surrounding transaction ends. For the webhook transaction: two events
+/// about one subscription are applied one after the other, never interleaved.
+pub fn locking(db: pog.Connection) -> SubscriptionRepository {
+  repository(db, " FOR UPDATE")
+}
+
+fn repository(db: pog.Connection, lock: String) -> SubscriptionRepository {
   let not_found = errors.subscription_not_found()
+  let first = fn(db, condition, values, not_found) {
+    first(db, condition, values, not_found, lock)
+  }
   SubscriptionRepository(
     add: add(db, _),
     save: save(db, _),
@@ -62,6 +76,21 @@ pub fn new(db: pog.Connection) -> SubscriptionRepository {
         not_found,
       )
     },
+    expire_incomplete_before: fn(before) {
+      pog.query(
+        "UPDATE subscriptions SET status = $1, updated_at = NOW()
+          WHERE status = $2 AND created_at < $3",
+      )
+      |> pog.parameter(
+        pog.text(subscription.status_to_string(subscription.Expired)),
+      )
+      |> pog.parameter(
+        pog.text(subscription.status_to_string(subscription.Incomplete)),
+      )
+      |> pog.parameter(pog.timestamp(before))
+      |> pog.execute(db)
+      |> postgres.count(entity:)
+    },
   )
 }
 
@@ -74,8 +103,8 @@ fn add(
     INSERT INTO subscriptions (user_id, plan_id, status, gateway_subscription_id,
                                gateway_customer_id, gateway_checkout_session_id, gateway_name,
                                current_period_start, current_period_end, cancel_at_period_end,
-                               canceled_at, trial_end, created_at, updated_at)
-    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $13)
+                               canceled_at, trial_end, last_event_at, created_at, updated_at)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $14)
     RETURNING " <> columns
 
   pog.query(sql)
@@ -91,6 +120,7 @@ fn add(
   |> pog.parameter(pog.bool(s.cancel_at_period_end))
   |> pog.parameter(pog.nullable(pog.timestamp, s.canceled_at))
   |> pog.parameter(pog.nullable(pog.timestamp, s.trial_end))
+  |> pog.parameter(pog.nullable(pog.timestamp, s.last_event_at))
   |> pog.parameter(pog.timestamp(s.created_at))
   |> pog.returning(row_decoder())
   |> pog.execute(db)
@@ -107,7 +137,7 @@ fn save(
        SET user_id = $2, plan_id = $3, status = $4, gateway_subscription_id = $5,
            gateway_customer_id = $6, gateway_checkout_session_id = $7, gateway_name = $8,
            current_period_start = $9, current_period_end = $10, cancel_at_period_end = $11,
-           canceled_at = $12, trial_end = $13, updated_at = $14
+           canceled_at = $12, trial_end = $13, last_event_at = $14, updated_at = $15
      WHERE id = $1
     RETURNING " <> columns
 
@@ -125,6 +155,7 @@ fn save(
   |> pog.parameter(pog.bool(s.cancel_at_period_end))
   |> pog.parameter(pog.nullable(pog.timestamp, s.canceled_at))
   |> pog.parameter(pog.nullable(pog.timestamp, s.trial_end))
+  |> pog.parameter(pog.nullable(pog.timestamp, s.last_event_at))
   |> pog.parameter(pog.timestamp(timestamp.system_time()))
   |> pog.returning(row_decoder())
   |> pog.execute(db)
@@ -136,13 +167,15 @@ fn first(
   condition: String,
   values: List(pog.Value),
   not_found: AppError,
+  lock: String,
 ) -> Result(Subscription, AppError) {
   pog.query(
     "SELECT "
     <> columns
     <> " FROM subscriptions WHERE "
     <> condition
-    <> " ORDER BY id LIMIT 1",
+    <> " ORDER BY id LIMIT 1"
+    <> lock,
   )
   |> list.fold(values, _, pog.parameter)
   |> pog.returning(row_decoder())
@@ -171,8 +204,9 @@ fn row_decoder() -> Decoder(Subscription) {
   use cancel_at_period_end <- decode.field(10, decode.bool)
   use canceled_at <- decode.field(11, optional_timestamp())
   use trial_end <- decode.field(12, optional_timestamp())
-  use created_at <- decode.field(13, pog.timestamp_decoder())
-  use updated_at <- decode.field(14, optional_timestamp())
+  use last_event_at <- decode.field(13, optional_timestamp())
+  use created_at <- decode.field(14, pog.timestamp_decoder())
+  use updated_at <- decode.field(15, optional_timestamp())
   decode.success(
     subscription.restore(SubscriptionSnapshot(
       id:,
@@ -188,6 +222,7 @@ fn row_decoder() -> Decoder(Subscription) {
       cancel_at_period_end:,
       canceled_at:,
       trial_end:,
+      last_event_at:,
       created_at:,
       updated_at:,
     )),

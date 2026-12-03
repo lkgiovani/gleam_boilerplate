@@ -29,14 +29,41 @@ pub fn new(rows: Table(User)) -> UserRepository {
         }
       }
     },
-    save: fn(changed) {
-      case table.get(rows, key(changed)) {
+    // Like the Postgres repository: only the fields that differ between
+    // before and after are written over the stored row.
+    save: fn(before, after) {
+      case table.get(rows, key(after)) {
         Error(Nil) -> Error(errors.user_not_found())
-        Ok(_) -> {
+        Ok(current) -> {
+          let b = user.snapshot(before)
+          let a = user.snapshot(after)
+          let c = user.snapshot(current)
           let stored =
             user.restore(
               UserSnapshot(
-                ..user.snapshot(changed),
+                ..c,
+                name: pick(b.name, a.name, c.name),
+                email: pick(b.email, a.email, c.email),
+                password_hash: pick(
+                  b.password_hash,
+                  a.password_hash,
+                  c.password_hash,
+                ),
+                img_url: pick(b.img_url, a.img_url, c.img_url),
+                admin: pick(b.admin, a.admin, c.admin),
+                active: pick(b.active, a.active, c.active),
+                email_verified: pick(
+                  b.email_verified,
+                  a.email_verified,
+                  c.email_verified,
+                ),
+                source: pick(b.source, a.source, c.source),
+                metadata: pick(b.metadata, a.metadata, c.metadata),
+                last_access: pick(b.last_access, a.last_access, c.last_access),
+                token_version: case a.token_version == b.token_version {
+                  True -> c.token_version
+                  False -> c.token_version + 1
+                },
                 updated_at: Some(timestamp.system_time()),
               ),
             )
@@ -61,4 +88,12 @@ fn find_by_email(rows: Table(User), email: String) -> Result(User, AppError) {
   table.values(rows)
   |> list.find(fn(u) { user.email(u) == email })
   |> result.replace_error(errors.user_not_found())
+}
+
+/// The new value when it changed, otherwise what is stored now.
+fn pick(old: a, new: a, stored: a) -> a {
+  case old == new {
+    True -> stored
+    False -> new
+  }
 }

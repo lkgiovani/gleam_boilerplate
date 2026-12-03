@@ -36,6 +36,17 @@ pub fn done(
   }
 }
 
+/// How many rows a statement affected.
+pub fn count(
+  result: Result(pog.Returned(a), pog.QueryError),
+  entity entity: String,
+) -> Result(Int, AppError) {
+  case result {
+    Ok(returned) -> Ok(returned.count)
+    Error(err) -> Error(to_app_error(err, entity))
+  }
+}
+
 pub fn transaction(
   db: pog.Connection,
   scope: fn(pog.Connection) -> stores,

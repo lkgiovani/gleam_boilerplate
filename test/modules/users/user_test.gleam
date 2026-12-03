@@ -1,4 +1,6 @@
+import gleam/list
 import gleam/option.{None, Some}
+import gleam/string
 import gleam/time/timestamp
 import modules/users/domain/user.{ProfileChanges, UserSnapshot}
 import shared/domain/error
@@ -25,10 +27,73 @@ pub fn a_new_user_is_active_unverified_and_without_credentials_test() {
 pub fn update_profile_keeps_fields_that_were_not_sent_test() {
   let assert Ok(ana) = user.create("Ana", "ana@example.com")
   let assert Ok(ana) =
-    user.update_profile(ana, ProfileChanges(name: None, img_url: Some("a.png")))
+    user.update_profile(
+      ana,
+      ProfileChanges(name: None, img_url: Some("https://cdn.example.com/a.png")),
+    )
 
   assert user.name(ana) == "Ana"
-  assert user.snapshot(ana).img_url == Some("a.png")
+  assert user.snapshot(ana).img_url == Some("https://cdn.example.com/a.png")
+}
+
+pub fn a_profile_picture_must_be_an_https_url_test() {
+  let assert Ok(ana) = user.create("Ana", "ana@example.com")
+  let picture = fn(url) {
+    user.update_profile(ana, ProfileChanges(name: None, img_url: Some(url)))
+  }
+  let assert Error(_) = picture("javascript:alert(1)")
+  let assert Error(_) = picture("http://example.com/a.png")
+  let assert Error(_) = picture("data:image/png;base64,AAAA")
+  let assert Error(_) = picture("https://example.com/a\".png")
+  let assert Error(_) = picture("https:///a.png")
+  let assert Ok(_) = picture("https://example.com/a.png")
+}
+
+pub fn emails_are_normalized_and_validated_test() {
+  assert user.validate_email("  Ana@Example.COM ") == Ok("ana@example.com")
+  let invalid = [
+    "",
+    "ana",
+    "ana@",
+    "@example.com",
+    "ana@example",
+    "ana@@example.com",
+    "a b@example.com",
+    "ana@example.com\r\nBcc: x@evil.com",
+    "ana@example.com,x@evil.com",
+    "<ana@example.com>",
+    "ana@exa_mple.com",
+    ".ana@example.com",
+    "ana..b@example.com",
+    "ana@-example.com",
+    "ana\u{0}@example.com",
+    string.repeat("a", 65) <> "@example.com",
+  ]
+  list.each(invalid, fn(email) {
+    let assert Error(_) = user.validate_email(email)
+  })
+}
+
+pub fn names_are_trimmed_and_bounded_test() {
+  let assert Ok(ana) = user.create("  Ana  ", "ana@example.com")
+  assert user.name(ana) == "Ana"
+  let assert Error(_) = user.create(string.repeat("a", 101), "ana@example.com")
+  let assert Error(_) = user.create("Ana\r\nBcc", "ana@example.com")
+}
+
+pub fn passwords_are_bounded_test() {
+  let assert Error(_) = user.validate_password("short")
+  let assert Error(_) = user.validate_password(string.repeat("a", 257))
+  let assert Ok(Nil) = user.validate_password(string.repeat("a", 256))
+}
+
+pub fn a_password_change_ends_the_sessions_test() {
+  let assert Ok(ana) = user.create("Ana", "ana@example.com")
+  let version = user.snapshot(ana).token_version
+  assert user.snapshot(user.change_password_hash(ana, "h")).token_version
+    == version + 1
+  assert user.snapshot(user.set_password_hash(ana, "h")).token_version
+    == version
 }
 
 pub fn update_profile_rejects_nothing_to_change_and_empty_name_test() {

@@ -23,6 +23,9 @@ pub type EventKind {
     checkout_session_ref: Option(String),
     customer_ref: Option(String),
     subscription_ref: Option(String),
+    /// Whether the payment is settled. A checkout paid with a delayed method
+    /// completes unpaid: it grants nothing until the payment settles.
+    paid: Bool,
   )
   PaymentSucceeded(
     subscription_ref: Option(String),
@@ -41,6 +44,10 @@ pub type EventKind {
     /// meaning.
     status: Option(GatewayStatus),
     cancel_at_period_end: Bool,
+    /// The gateway price the subscription bills now: a plan change made at
+    /// the gateway (billing portal) moves the local subscription to the plan
+    /// of that price.
+    price_ref: Option(String),
   )
   SubscriptionCanceled(subscription_ref: Option(String))
   /// An event with no local meaning: acknowledged and ignored.
@@ -54,6 +61,10 @@ pub type GatewayEvent {
     kind: EventKind,
     /// The body as the gateway sent it (JSON), kept for auditing.
     raw_payload: String,
+    /// When the gateway created the event. Gateways do not deliver in order:
+    /// an event older than the last one applied to a subscription changes
+    /// nothing.
+    occurred_at: Option(Timestamp),
   )
 }
 
@@ -69,8 +80,12 @@ pub fn event_type(kind: EventKind) -> String {
   }
 }
 
+// The inputs of the operations that create something at the gateway carry an
+// idempotency key: the gateway performs a request with a key it already saw
+// only once, so a repeated request cannot charge, refund or create twice.
+
 pub type CreateCustomerInput {
-  CreateCustomerInput(email: String, name: String)
+  CreateCustomerInput(email: String, name: String, idempotency_key: String)
 }
 
 pub type CreateCheckoutInput {
@@ -79,6 +94,7 @@ pub type CreateCheckoutInput {
     price_id: String,
     success_url: String,
     cancel_url: String,
+    idempotency_key: String,
   )
 }
 
@@ -98,6 +114,7 @@ pub type RefundInput {
     charge_id: String,
     amount_cents: Option(Int),
     reason: Option(String),
+    idempotency_key: String,
   )
 }
 
@@ -139,6 +156,8 @@ pub type PaymentGateway {
     get_subscription_status: fn(String) -> Result(StatusSnapshot, String),
     update_payment_method: fn(UpdatePaymentMethodInput) -> Result(Nil, String),
     refund_payment: fn(RefundInput) -> Result(RefundResult, String),
+    /// The customer a charge was billed to (`None` when it has none).
+    get_charge_customer: fn(String) -> Result(Option(String), String),
     create_billing_portal_session: fn(CreatePortalInput) ->
       Result(PortalResult, String),
   )

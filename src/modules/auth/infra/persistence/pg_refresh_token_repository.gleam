@@ -27,7 +27,20 @@ pub fn new(db: pog.Connection) -> RefreshTokenRepository {
     revoke_all_for_user: fn(user_id, at) {
       revoke_where(db, "user_id = $1", pog.int(user_id), at)
     },
+    purge_expired: purge_expired(db, _),
   )
+}
+
+/// An expired token can no longer be exchanged nor replayed: its row is only
+/// dead weight.
+fn purge_expired(
+  db: pog.Connection,
+  before: Timestamp,
+) -> Result(Int, AppError) {
+  pog.query("DELETE FROM refresh_tokens WHERE expires_at < $1")
+  |> pog.parameter(pog.timestamp(before))
+  |> pog.execute(db)
+  |> postgres.count(entity:)
 }
 
 fn add(db: pog.Connection, token: RefreshToken) -> Result(Nil, AppError) {
